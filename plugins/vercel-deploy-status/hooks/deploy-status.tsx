@@ -19,12 +19,26 @@ import {
   merge,
   isDeployCommand,
   findLinkedBelow,
+  eventsUrl,
+  splitLines,
+  eventText,
+  keepLast,
+  tellMode,
+  shouldTell,
+  failureText,
 } from './queue.ts'
 
 // The Vercel deploy queue of the linked project, drawn as a block in the band
 // above the prompt: a header with the counts, then one line per deploy that is
 // queued, building, or just finished. It polls `vercel ls` on the host and
-// never starts a turn.
+// starts no turn, but for one case the `tellClaude` setting governs: a deploy
+// that fails is told to Claude (by default only one a push in this session
+// started), entering the running turn at its next step.
+//
+// With a Vercel token (the `vercelToken` setting or VERCEL_TOKEN) and Claude
+// Code 2.1.333+, it also follows each building deploy's log with
+// $.http.stream: the band shows its newest line, the end of the stream asks
+// for a poll at once, and a deploy with a live stream needs no active polling.
 //
 // A push or a PR merge wakes it: the Bash call that ran `git push`,
 // `gh pr merge` or `vercel deploy` puts the block into "waiting" and polls at
@@ -53,6 +67,8 @@ export const register: Register = (on, options) => {
   const holdMs = num(options.holdFinishedMinutes, 5) * 60 * 1000
   const watchMs = num(options.watchAfterPushMinutes, 6) * 60 * 1000
   const maxRows = Math.floor(num(options.maxRows, 8))
+  const tell = tellMode(options.tellClaude)
+  const LOG_LINES = 30 // build log lines kept per deploy, for the band and for Claude
 
   // The band reads these; session.start's poll loop writes them. They live
   // out here because the two hooks are separate closures.
@@ -62,7 +78,14 @@ export const register: Register = (on, options) => {
 
   // Set by session.start once the project is linked; until then a push has
   // nothing to wake.
-  let wake: (() => Promise<void>) | null = null
+  let wake: ((pushed?: boolean) => Promise<void>) | null = null
+
+  // The streamed build logs, by deploy URL, and the streams still open
+  const logs = new Map<string, string[]>()
+  const streams = new Map<string, AbortController>()
+  const opened = new Map<string, number>() // when each deploy's stream last opened
+  const own = new Set<string>() // deploys a push in this session started
+  const told = new Set<string>() // failed deploys Claude has been told about
 
   const waiting = (now: number): boolean => pushedAt !== null && now - pushedAt < watchMs
   const inFlightRows = (): Row[] => rows.filter((r) => IN_FLIGHT.has(r.d.state))
@@ -102,12 +125,16 @@ export const register: Register = (on, options) => {
             const ref = d.meta?.githubCommitRef ?? ''
             const where = [targetOf(d), ref].filter(Boolean).join(' · ')
             const subject = d.meta?.githubCommitMessage ? cut(d.meta.githubCommitMessage, 72) : ''
+            const last = IN_FLIGHT.has(d.state) ? logs.get(d.url)?.at(-1) : undefined
             return (
-              <Box gap={2}>
-                <Text color={COLOR[d.state]}>{`${DOT[d.state]} ${LABEL[d.state].padEnd(LABEL_WIDTH)}`}</Text>
-                <Text dimColor>{where}</Text>
-                <Text>{clock(r, now)}</Text>
-                {subject ? <Text dimColor wrap="truncate-end">{subject}</Text> : <Text>{''}</Text>}
+              <Box flexDirection="column">
+                <Box gap={2}>
+                  <Text color={COLOR[d.state]}>{`${DOT[d.state]} ${LABEL[d.state].padEnd(LABEL_WIDTH)}`}</Text>
+                  <Text dimColor>{where}</Text>
+                  <Text>{clock(r, now)}</Text>
+                  {subject ? <Text dimColor wrap="truncate-end">{subject}</Text> : <Text>{''}</Text>}
+                </Box>
+                {last ? <Text dimColor wrap="truncate-end">{`  └ ${last}`}</Text> : <Text>{''}</Text>}
               </Box>
             )
           })}
@@ -140,14 +167,80 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
+    let orgId: string | undefined
     try {
-      const link = JSON.parse(await $.fs.read(`${dir}/.vercel/project.json`)) as { projectName?: string }
+      const link = JSON.parse(await $.fs.read(`${dir}/.vercel/project.json`)) as { projectName?: string; orgId?: string }
       if (link.projectName) project = link.projectName
+      orgId = link.orgId
     } catch {
       // The label falls back to "vercel"; the CLI still resolves the link.
     }
 
     let errorShown = false
+
+    // Streaming needs a token and $.http.stream (2.1.333+). Without either the
+    // poll does it all, as before. (An older build has no $.http.stream: the
+    // call throws a TypeError, which turns streaming off.)
+    let token = String(options.vercelToken || (await $.env.get('VERCEL_TOKEN')) || '')
+    const canStream = (): boolean => token !== ''
+
+    // Follow one deploy's build log until it ends, then look now
+    const follow = (url: string, now: number) => {
+      const ac = new AbortController()
+      streams.set(url, ac)
+      opened.set(url, now)
+      logs.set(url, []) // a stream starts from the first event, so a reopened one starts over
+      void (async () => {
+        let rest = ''
+        try {
+          const feed = $.http.stream(
+            eventsUrl(url, orgId),
+            { headers: { Authorization: `Bearer ${token}` }, timeoutMs: 600_000 },
+            { signal: ac.signal },
+          )
+          for await (const piece of feed) {
+            const split = splitLines(rest + (piece.text ?? ''))
+            rest = split.rest
+            const added = split.lines.map(eventText).filter((t): t is string => t !== null)
+            if (added.length) {
+              logs.set(url, keepLast(logs.get(url) ?? [], added, LOG_LINES))
+              $.ui.invalidate('ui.render')
+            }
+          }
+          const res = await feed.result
+          if (res.status === 401 || res.status === 403) {
+            // A bad token: one line, then polling alone for the session
+            token = ''
+            $.ui.log(`vercel-deploy-status: Vercel refused the token (${res.status}), so build logs are off`)
+          }
+        } catch (err) {
+          if (err instanceof TypeError && !logs.get(url)?.length) {
+            token = '' // no $.http.stream in this build: poll only
+            $.ui.log('vercel-deploy-status: this Claude Code has no $.http.stream (2.1.333+), so build logs are off')
+          } else if (!ac.signal.aborted) {
+            $.ui.log(`vercel-deploy-status: build log stream: ${err instanceof Error ? err.message : String(err)}`)
+          }
+        } finally {
+          if (streams.get(url) === ac) streams.delete(url)
+          // The build ended (or the stream did): the poll says how
+          if (!ac.signal.aborted) void wake?.(false)
+        }
+      })()
+    }
+
+    const stopStream = (url: string) => {
+      streams.get(url)?.abort()
+      streams.delete(url)
+    }
+
+    // A deploy failed: tell Claude, once, in the running turn if there is one
+    const tellClaude = (d: Deployment) => {
+      if (told.has(d.url) || !shouldTell(tell, d, own)) return
+      told.add(d.url)
+      $.prompt
+        .submit({ text: failureText(project, d, logs.get(d.url) ?? [], dir), wait: false })
+        .catch((err: unknown) => $.ui.log(`vercel-deploy-status: could not tell Claude: ${err instanceof Error ? err.message : String(err)}`))
+    }
 
     // True while the loop should keep the active rate: a deploy is in flight,
     // or a push is still inside its watch window.
@@ -172,17 +265,32 @@ export const register: Register = (on, options) => {
 
       const now = await $.clock.now()
       const m = merge(rows, list, now, holdMs)
+      const fromPush = waiting(now) // a deploy that shows up now is the push's
       for (const d of m.started) {
         $.ui.toast(`▲ ${project}: deploy started (${targetOf(d)})`)
+        if (fromPush) own.add(d.url)
         pushedAt = null // the deploy we were waiting for is here
       }
       for (const d of m.finished) {
+        stopStream(d.url)
         $.ui.toast(`▲ ${project}: ${LABEL[d.state]} after ${elapsed((d.ready ?? now) - d.createdAt)}`, {
           timeoutMs: 8000,
         })
+        tellClaude(d)
       }
       rows = m.rows
-      return inFlightRows().length > 0 || waiting(now)
+      // Logs of deploys gone from the band go too
+      for (const url of [...logs.keys()]) if (!rows.some((r) => r.d.url === url)) logs.delete(url)
+      // Each deploy in flight gets a stream, where one can be had. One that
+      // ended while its deploy is still building opens again a minute later at
+      // the soonest, so a stream Vercel closes at once never spins.
+      for (const r of inFlightRows()) {
+        const url = r.d.url
+        if (canStream() && !streams.has(url) && now - (opened.get(url) ?? -Infinity) >= 60_000) follow(url, now)
+      }
+      for (const url of [...opened.keys()]) if (!rows.some((r) => r.d.url === url)) opened.delete(url)
+      // A deploy with a live stream needs no active poll: its stream's end asks for one
+      return inFlightRows().some((r) => !streams.has(r.d.url)) || waiting(now)
     }
 
     // One loop at a time. A push that lands while a poll runs asks for one
@@ -214,8 +322,8 @@ export const register: Register = (on, options) => {
 
     // A push cancels the pending idle wait and looks now.
     // (`$.clock.now()` is a promise, so each read of it is awaited.)
-    wake = async () => {
-      pushedAt = await $.clock.now()
+    wake = async (pushed = true) => {
+      if (pushed) pushedAt = await $.clock.now()
       $.ui.invalidate('ui.render')
       timer?.cancel()
       timer = null

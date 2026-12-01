@@ -79,7 +79,7 @@ export function elapsed(ms: number): string {
 }
 
 export function cut(text: string, max: number): string {
-  const one = text.split('\n')[0].trim()
+  const one = (text.split('\n')[0] ?? '').trim()
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 
@@ -194,4 +194,75 @@ export async function findLinkedBelow(
     level = listed.flatMap((l) => l.dirs.filter((e) => e.name !== 'node_modules' && !e.name.startsWith('.')).map((e) => `${l.dir}/${e.name}`))
   }
   return null
+}
+
+// --- the build log, streamed ------------------------------------------------
+
+// Vercel's build events for one deploy, followed as they arrive: one JSON
+// object per line. `teamId` is the link file's `orgId` when it names a team.
+export function eventsUrl(deployUrl: string, orgId?: string): string {
+  const id = encodeURIComponent(deployUrl.replace(/^https?:\/\//, ''))
+  const team = orgId?.startsWith('team_') ? `&teamId=${encodeURIComponent(orgId)}` : ''
+  return `https://api.vercel.com/v3/deployments/${id}/events?follow=1&builds=1${team}`
+}
+
+// A stream's pieces end anywhere, so a line can span two. Feed each piece in
+// with what was left over; whole lines come out, the rest waits.
+export function splitLines(buffered: string): { lines: string[]; rest: string } {
+  const parts = buffered.split('\n')
+  const rest = parts.pop() ?? ''
+  return { lines: parts.map((l) => l.replace(/\r$/, '')).filter((l) => l.trim() !== ''), rest }
+}
+
+// The log text of one event line, or null for one with none (a delimiter, a
+// state change). Newer events carry it in `payload.text`, older ones in `text`.
+export function eventText(line: string): string | null {
+  let ev: { type?: string; text?: unknown; payload?: { text?: unknown } }
+  try {
+    ev = JSON.parse(line)
+  } catch {
+    return null
+  }
+  if (ev.type !== 'stdout' && ev.type !== 'stderr' && ev.type !== 'command') return null
+  const text = typeof ev.payload?.text === 'string' ? ev.payload.text : typeof ev.text === 'string' ? ev.text : ''
+  const one = text.replace(/\x1b\[[0-9;]*m/g, '').trimEnd()
+  return one === '' ? null : one
+}
+
+// Keep the last `max` lines, oldest first.
+export function keepLast(lines: string[], added: string[], max: number): string[] {
+  return [...lines, ...added].slice(-max)
+}
+
+// --- telling Claude about a failed deploy ----------------------------------
+
+export type TellClaude = 'own' | 'all' | 'off'
+
+// The setting: `own` (default) tells Claude about a failed deploy that a push,
+// merge or deploy in this session started; `all` about any failed deploy of
+// the project; `off` never.
+export function tellMode(v: unknown): TellClaude {
+  return v === 'all' || v === 'off' ? v : 'own'
+}
+
+export function shouldTell(mode: TellClaude, d: Deployment, own: ReadonlySet<string>): boolean {
+  if (d.state !== 'ERROR' || mode === 'off') return false
+  return mode === 'all' || own.has(d.url)
+}
+
+// The message Claude gets: what failed, the end of the build log where the
+// stream had it, and the command for the whole log.
+export const TELL_MARKER = 'vercel-deploy-status'
+export function failureText(project: string, d: Deployment, log: string[], dir: string): string {
+  const where = [targetOf(d), d.meta?.githubCommitRef].filter(Boolean).join(' · ')
+  const subject = d.meta?.githubCommitMessage ? ` for "${cut(d.meta.githubCommitMessage, 100)}"` : ''
+  const url = `https://${d.url.replace(/^https?:\/\//, '')}`
+  const tail = log.length
+    ? `\n\nThe end of the build log:\n\`\`\`\n${log.join('\n')}\n\`\`\``
+    : ''
+  return (
+    `(${TELL_MARKER}) The Vercel deploy of ${project} (${where})${subject} failed: ${url}.${tail}\n\n` +
+    `For the whole log, run \`vercel inspect --logs ${url}\` in ${dir}. ` +
+    `If the failure comes from the work in this session, find the cause and fix it. If not, just tell the user.`
+  )
 }

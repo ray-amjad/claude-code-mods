@@ -114,7 +114,7 @@
       "name": "vercel-deploy-status",
       "source": "./plugins/vercel-deploy-status",
       "description": "Pins the Vercel deploy queue of the linked project under the prompt: every deploy queued, building or just finished, with its phase and elapsed time",
-      "version": "1.0.5",
+      "version": "1.1.0",
       "author": {
         "name": "Ray Amjad"
       },
