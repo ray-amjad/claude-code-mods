@@ -2,7 +2,7 @@
 
 A Claude Code mod that keeps your auto-memory up to date in the background, so the main session never stops to write it.
 
-In -p / SDK sessions no pane is opened. At exit, a `claude -p` run waits up to 30 seconds for the mod's work (`$.session.waitUntil`). The fork itself can't run once the conversation is over, so a run that must have its memory written should still set `MEMORY_FORK_WAIT=1`: the turn then holds until the write lands. Long-lived SDK sessions don't need it.
+In -p / SDK sessions no pane is opened. **A `claude -p` run must set `MEMORY_FORK_WAIT=1` to get its memory written.** Without it the process exits a few milliseconds after the answer and nothing is written. The mod also hands its work to `$.session.waitUntil`, but on 2.1.333 that does not hold the fork: the fork cannot run once the conversation is over (tested on Windows, 2.1.333). With `MEMORY_FORK_WAIT=1` the turn itself holds until the write lands. Long-lived SDK sessions don't need it.
 
 Needs Claude Code 2.1.333 or later.
 
@@ -25,7 +25,7 @@ Two sessions in one project share one memory folder, and so does a dream pass. E
 
 - Writes can't clobber another session's memory (compare-and-set, see above).
 - Removals use `$.fs.remove`. The `rm` and PowerShell commands are gone.
-- A `claude -p` run waits for the mod's work at exit.
+- A `claude -p` run still needs `MEMORY_FORK_WAIT=1` to write memory. `$.session.waitUntil` does not hold the fork today.
 - Needs Claude Code 2.1.333 or later.
 
 A band above the prompt shows the run (`Memory: updating …`, then the lines added and removed and the files changed, as in `Memory: +13 −13 · db-p99-under-10ms.md, MEMORY.md`) with **Open** and **Hide** buttons. **Open** shows a pane listing every run this session, each file with its own `+added −removed` count, and the session total at the top. `/memory-fork` opens the same pane.

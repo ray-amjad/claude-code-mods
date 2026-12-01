@@ -329,9 +329,10 @@ export const register: Register = on => {
     const result = await next(e)
     if (e.agentId === undefined && e.reason === 'answer') {
       const work = consider($).catch(() => undefined)
-      // A -p or SDK run waits up to 30 s at exit for this. The fork itself can
-      // not run after the conversation ends, so MEMORY_FORK_WAIT=1 still holds
-      // the turn open until the write lands, for a -p run that must have it.
+      // waitUntil does not hold the fork today: on 2.1.333 a -p run exits a few
+      // ms after this and nothing is written, since the fork cannot run once
+      // the conversation is over. A -p run needs MEMORY_FORK_WAIT=1, which
+      // holds the turn itself open until the write lands.
       $.session.waitUntil(work, { label: 'memory write' })
       if ((await $.env.get('MEMORY_FORK_WAIT')) === '1') await work
     }
