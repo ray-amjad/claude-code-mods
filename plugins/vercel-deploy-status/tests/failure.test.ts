@@ -24,8 +24,9 @@ function world(on: any, env: Record<string, string> = {}) {
   on('ui.toast', () => ({ value: undefined }) as never)
   on('ui.log', () => ({ value: undefined }) as never)
   on('ui.render', () => ({ type: 'Text', children: [''] }) as never)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ deployments: list.now }), stderr: '' } }) as never)
-  on('tool.call', { tool: 'Bash' }, () => ({ result: '' }) as never)
+  const polls = { n: 0 }
+  on('process.run', () => { polls.n += 1; return { value: { exitCode: 0, stdout: JSON.stringify({ deployments: list.now }), stderr: '' } } as never })
+  on('tool.call', () => ({ result: '' }) as never)
   on('prompt.submit', (_$: any, e: any) => { submitted.push(e); return { text: e.text } as never })
   on('http.fetch', (_$: any, e: any) => {
     fetched.push(e)
@@ -36,7 +37,7 @@ function world(on: any, env: Record<string, string> = {}) {
     ]
     return { value: { status: 200, ok: true, headers: {}, text: lines.map((l) => JSON.stringify(l)).join('\n') + '\n' } } as never
   })
-  return { clock, list, submitted, fetched }
+  return { clock, list, submitted, fetched, polls }
 }
 
 async function pushThenFail($: any, w: ReturnType<typeof world>) {
@@ -110,4 +111,67 @@ test('without a token there is no stream, only the poll', async ($: any, on) => 
   const w = world(on)
   await pushThenFail($, w)
   expect(w.fetched.length).toBe(0)
+})
+
+test('own: a deploy started from the PowerShell tool (Windows) counts as this session\'s', async ($: any, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
+  await w.clock.settle()
+  w.list.now = [BUILDING]
+  await $.tool.call({ tool: 'PowerShell', command: 'vercel deploy --prod' } as never)
+  await w.clock.settle()
+  w.list.now = [FAILED]
+  await w.clock.advance(61_000)
+  expect(w.submitted.length).toBe(1)
+  expect(w.submitted[0].wait).toBe(false)
+})
+
+test('a PowerShell push wakes the poll at once, not at the idle poll', async ($: any, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
+  await w.clock.settle()
+  const before = w.polls.n
+  await $.tool.call({ tool: 'PowerShell', command: 'git push origin main' } as never)
+  await w.clock.settle()
+  expect(w.polls.n).toBe(before + 1)
+})
+
+// The build failed between polls: the first poll that sees the deploy sees Error
+const LATE = { ...FAILED, url: 'demo-late.vercel.app', createdAt: 1_000_000 + 5_000 }
+
+test('own: a deploy the push started that is first seen already failed is still told', async ($: any, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
+  await w.clock.settle()
+  await w.clock.advance(10_000)
+  w.list.now = [LATE]
+  await $.tool.call({ tool: 'Bash', command: 'git push' } as never)
+  await w.clock.settle()
+  expect(w.submitted.length).toBe(1)
+  expect(w.submitted[0].text).toContain('https://demo-late.vercel.app')
+  // Once, though it stays on the list
+  await w.clock.advance(10 * 60_000)
+  expect(w.submitted.length).toBe(1)
+})
+
+test('own: a failed deploy first seen with no push waiting is not told', async ($: any, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
+  await w.clock.settle()
+  w.list.now = [LATE]
+  await w.clock.advance(61_000)
+  expect(w.submitted.length).toBe(0)
+})
+
+test('all: a new deploy first seen already failed is told; one older than the session is not', { options: { tellClaude: 'all' } }, async ($: any, on) => {
+  const w = world(on)
+  const OLD = { ...FAILED, url: 'demo-old.vercel.app', createdAt: 1_000_000 - 60 * 60_000 }
+  w.list.now = [OLD]
+  await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
+  await w.clock.settle()
+  expect(w.submitted.length).toBe(0)
+  w.list.now = [LATE, OLD]
+  await w.clock.advance(61_000)
+  expect(w.submitted.length).toBe(1)
+  expect(w.submitted[0].text).toContain('https://demo-late.vercel.app')
 })

@@ -12,7 +12,7 @@ off.
 
 Does nothing in -p / SDK sessions.
 
-## What's new in 1.1.0
+## What's new in 1.1.1
 
 - When a deploy fails, Claude is told in its running turn, with the end of
   the build log. By default only for a deploy that a push, merge or deploy in
@@ -106,7 +106,8 @@ lands. The "waiting for a deploy" line then holds for up to 6 minutes. If no
 deploy appears in that window, the block clears and the poll goes back to the
 idle rate.
 
-The three commands are matched in the `Bash` tool call's command string. A
+The three commands are matched in the command of a `Bash`, `PowerShell`
+or `Monitor` tool call. A
 push you type into a different terminal is not seen. The next idle poll picks
 that deploy up anyway, up to 60 seconds later.
 
@@ -120,10 +121,16 @@ carries the last 30 lines of the build log when the log was streamed, and
 always the `vercel inspect --logs` command for the whole log. Claude is told
 once per deploy.
 
+A build can fail before any poll saw it in flight, so the first poll sees it
+already in `Error`. It is still reported: under `own` when it is newer than
+the push that was waiting, under `all` when it is newer than the session.
+
 `tellClaude` decides which failures:
 
 - `own` (the default): only a deploy that showed up while a `git push`,
   `gh pr merge` or `vercel deploy` from this session was waiting for one.
+  Those count from the `Bash` tool, the `PowerShell` tool (Windows) and
+  `Monitor`.
   Those are Claude's own pushes, so the fix is Claude's to make.
 - `all`: any failed deploy of the project, a teammate's too.
 - `off`: never. The band and the toast still show it.
@@ -148,7 +155,7 @@ stream off for the session, with one line in the debug log.
 | Event | What it does |
 | --- | --- |
 | `session.start` | Finds the `.vercel/project.json` link, reads the project name, and starts the poll loop. If there is no link file, it logs one line and goes quiet for the session |
-| `tool.call` on `Bash` | Waits for the command to finish. If the command was a push, a merge or a deploy, it wakes the poll loop |
+| `tool.call` on `Bash`, `PowerShell`, `Monitor` | Waits for the command to finish. If the command was a push, a merge or a deploy, it wakes the poll loop |
 | `ui.render` on `AbovePrompt` | Draws the header and the rows from the last poll. A 1-second tick keeps the clocks moving between polls |
 
 The poll runs `vercel ls --format json --non-interactive` from the linked
@@ -221,7 +228,7 @@ hooks/queue.ts            everything with no UI in it: types, the wake regex,
                           the formatters, the merge of one poll into the
                           next queue, the build log parser and the failure
                           message. Imports nothing
-test/queue.test.mts       76 checks on queue.ts, on bare Node
+test/queue.test.mts       77 checks on queue.ts, on bare Node
 tests/*.test.ts           the hooks, under `claude plugin test`
 ```
 

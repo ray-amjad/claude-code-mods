@@ -23,6 +23,7 @@ import {
   tellMode,
   shouldTell,
   failureText,
+  freshFailures,
 } from '../hooks/queue.ts'
 
 let checks = 0
@@ -246,6 +247,14 @@ ok(tellMode(undefined) === 'own' && tellMode('all') === 'all' && tellMode('off')
   ok(!shouldTell('all', { ...failed, state: 'CANCELED' }, new Set(['u1'])), 'a canceled deploy is not a failure')
   const text = failureText('demo', failed, [], '/w')
   ok(text.includes('failed: https://u1.') && !text.includes('build log:') && text.includes('vercel inspect --logs https://u1` in /w'), 'without a log, the message points at vercel inspect')
+}
+
+{
+  const d = (url: string, state: Deployment['state'], createdAt: number): Deployment => ({ url, name: 'n', state, target: null, createdAt })
+  const list = [d('new', 'ERROR', 200), d('old', 'ERROR', 50), d('ok', 'READY', 200), d('queued', 'ERROR', 300), d('done', 'ERROR', 300)]
+  const rows: Row[] = [{ d: d('queued', 'BUILDING', 300), finishedAt: null }]
+  const got = freshFailures(rows, list, 100, new Set(['done'])).map((x) => x.url)
+  ok(got.join() === 'new', 'freshFailures: failed, new enough, not on the queue, not shown before')
 }
 
 console.log(`ok  ${checks} checks passed`)

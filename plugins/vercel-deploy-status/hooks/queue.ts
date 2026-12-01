@@ -266,3 +266,18 @@ export function failureText(project: string, d: Deployment, log: string[], dir: 
     `If the failure comes from the work in this session, find the cause and fix it. If not, just tell the user.`
   )
 }
+
+// --- a deploy first seen already failed --------------------------------------
+
+// A build can fail between two polls, so the first poll that sees a deploy
+// may see it in Error: never in flight, so `merge` leaves it out. These are
+// the ones to report anyway: failed, created at `since` or later, and not on
+// the queue or reported already.
+export function freshFailures(rows: Row[], list: Deployment[], since: number, handled: ReadonlySet<string>): Deployment[] {
+  const known = new Set(rows.map((r) => r.d.url))
+  return list.filter((d) => d.state === 'ERROR' && d.createdAt >= since && !known.has(d.url) && !handled.has(d.url))
+}
+
+// How far before the push finished its deploy may have been created: the push
+// command can run for a while, and the two clocks differ a little.
+export const PUSH_SLACK_MS = 2 * 60 * 1000

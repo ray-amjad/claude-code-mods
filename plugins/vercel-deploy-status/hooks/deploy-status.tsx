@@ -26,6 +26,8 @@ import {
   tellMode,
   shouldTell,
   failureText,
+  freshFailures,
+  PUSH_SLACK_MS,
 } from './queue.ts'
 
 // The Vercel deploy queue of the linked project, drawn as a block in the band
@@ -86,6 +88,8 @@ export const register: Register = (on, options) => {
   const opened = new Map<string, number>() // when each deploy's stream last opened
   const own = new Set<string>() // deploys a push in this session started
   const told = new Set<string>() // failed deploys Claude has been told about
+  const handled = new Set<string>() // deploys first seen already failed, already shown
+  let startedAt = 0 // when the session started: `all` reports nothing older
 
   const waiting = (now: number): boolean => pushedAt !== null && now - pushedAt < watchMs
   const inFlightRows = (): Row[] => rows.filter((r) => IN_FLIGHT.has(r.d.state))
@@ -145,8 +149,12 @@ export const register: Register = (on, options) => {
     )
   })
 
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const command = typeof e.command === 'string' ? e.command : ''
+  // Any shell tool: Bash, PowerShell (Windows) and Monitor. PowerShell is in
+  // the Windows build's tool names and not in every other's, so it is typed
+  // through `string` here; the matcher takes it all the same.
+  on('tool.call', { tool: ['Bash', 'PowerShell' as string as 'Bash', 'Monitor'] }, async ($, e, next) => {
+    const input = e as unknown as { command?: unknown }
+    const command = typeof input.command === 'string' ? input.command : ''
     if (!isDeployCommand(command)) return next(e)
 
     // Let the push finish first: Vercel has nothing to report until it lands.
@@ -160,6 +168,7 @@ export const register: Register = (on, options) => {
     // (The field is `isInteractive`. The old check read `e.interactive`,
     // which does not exist, so it kept the mod off everywhere.)
     if (e.isInteractive === false || e.surface == null) return next(e)
+    startedAt = await $.clock.now()
 
     const dir = await findLinkedDir($, e.cwd)
     if (!dir) {
@@ -266,6 +275,10 @@ export const register: Register = (on, options) => {
       const now = await $.clock.now()
       const m = merge(rows, list, now, holdMs)
       const fromPush = waiting(now) // a deploy that shows up now is the push's
+      // A deploy that failed before any poll saw it in flight: the push's own
+      // when it is newer than the push, else (for `all`) any newer than the session
+      const pushSince = fromPush && pushedAt !== null ? pushedAt - PUSH_SLACK_MS : Infinity
+      const failedUnseen = freshFailures(rows, list, Math.min(pushSince, tell === 'all' ? startedAt : Infinity), handled)
       for (const d of m.started) {
         $.ui.toast(`▲ ${project}: deploy started (${targetOf(d)})`)
         if (fromPush) own.add(d.url)
@@ -278,6 +291,17 @@ export const register: Register = (on, options) => {
         })
         tellClaude(d)
       }
+      for (const d of failedUnseen) {
+        handled.add(d.url)
+        if (d.createdAt >= pushSince) {
+          own.add(d.url)
+          pushedAt = null // the deploy we were waiting for is here, already over
+        }
+        $.ui.toast(`▲ ${project}: ${LABEL[d.state]} after ${elapsed((d.ready ?? now) - d.createdAt)}`, { timeoutMs: 8000 })
+        m.rows.push({ d, finishedAt: now })
+        tellClaude(d)
+      }
+      if (failedUnseen.length) m.rows.sort((a, b) => b.d.createdAt - a.d.createdAt)
       rows = m.rows
       // Logs of deploys gone from the band go too
       for (const url of [...logs.keys()]) if (!rows.some((r) => r.d.url === url)) logs.delete(url)
