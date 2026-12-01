@@ -78,14 +78,14 @@ export const register: Register = (on, options) => {
 
     const group = (title: string, color: string, items: BoardItem[], opts: { buttons?: boolean; dim?: boolean; max: number }) => (
       <Box flexDirection="column" marginTop={1}>
-        <Text bold color={color}>
+        <Text weight="bold" color={color}>
           {title} · {items.length}
         </Text>
         {items.length === 0 && <Text dimColor> nothing</Text>}
         {items.slice(0, opts.max).map(it => (
           <Box flexDirection="column" key={`${title}-${it.id}-${it.title}`}>
             <Text dimColor={opts.dim} wrap="wrap">
-              {it.id ? <Text bold>{it.id} </Text> : ''}
+              {it.id ? <Text weight="bold">{it.id} </Text> : ''}
               {it.title}
             </Text>
             {it.note && !opts.dim && (
