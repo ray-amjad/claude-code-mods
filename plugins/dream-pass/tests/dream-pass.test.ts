@@ -119,24 +119,19 @@ test('userRows keeps the user rows of a transcript, LF or CRLF, with no grep', a
   expect(userRows('')).toEqual([])
 })
 
-test('Mac and Linux use rm, mv, kill and grep, as before', async () => {
-  expect(commandFor(false, 'remove', ['/m/a.md', '/m/b c.md'])).toEqual([['rm', '-f', '/m/a.md', '/m/b c.md'], {}])
-  expect(commandFor(false, 'rename', '/m/1', '/m/undone-1')).toEqual([['mv', '/m/1', '/m/undone-1'], {}])
+test('the two jobs left for a command: kill -0 and grep on Mac and Linux', async () => {
   expect(commandFor(false, 'alive', 4242)).toEqual([['kill', '-0', '4242'], {}])
   expect(commandFor(false, 'userRows', '/t/s.jsonl')).toEqual([['grep', '-E', '"type": ?"user"', '/t/s.jsonl'], {}])
 })
 
-test('Windows uses PowerShell, with each path in an env var and never in the script', async () => {
-  const paths = ['C:\\m\\a.md', "C:\\m\\b c'; rm -r x.md"]
-  for (const [job, arg, to] of [['remove', paths], ['rename', 'C:\\m\\1', 'C:\\m\\undone-1'], ['alive', 4242], ['userRows', 'C:\\t\\s.jsonl']] as const) {
-    const [argv, init] = commandFor(true, job, arg, to)
+test('Windows uses PowerShell, with the argument in an env var and never in the script', async () => {
+  for (const [job, arg] of [['alive', 4242], ['userRows', "C:\\t\\s'; rm -r x.jsonl"]] as const) {
+    const [argv, init] = commandFor(true, job, arg) as [string[], unknown]
     expect(argv.slice(0, 4)).toEqual(['powershell', '-NoProfile', '-NonInteractive', '-Command'])
     expect(argv[4]).toContain('$env:DREAM_PASS_ARG')
-    for (const p of [paths, arg, to].flat()) if (p !== undefined) expect(argv[4]).not.toContain(String(p))
+    expect(argv[4]).not.toContain(String(arg))
+    expect(init).toEqual({ env: { DREAM_PASS_ARG: String(arg) } })
   }
-  expect(commandFor(true, 'remove', paths)[1]).toEqual({ env: { DREAM_PASS_ARG: paths.join('\n') } })
-  expect(commandFor(true, 'rename', 'C:\\m\\1', 'C:\\m\\undone-1')[1]).toEqual({ env: { DREAM_PASS_ARG: 'C:\\m\\1', DREAM_PASS_TO: 'C:\\m\\undone-1' } })
-  expect(commandFor(true, 'alive', 4242)[1]).toEqual({ env: { DREAM_PASS_ARG: '4242' } })
 })
 
 test('the memory-write guard matches a Windows path with either separator, without case', () => {
@@ -158,7 +153,7 @@ test('parsePlan drops a merge with no source left, and every other edit to a mer
     rewritten: [{ file: 'b.md', content: 'undo the merge' }, { file: 'c.md', content: 'c2' }],
     removed: [{ file: 'a.md' }],
     added: [{ file: 'new.md', content: 'n' }],
-  }), files)
+  }), files)!
   expect(plan.merged.map((m: any) => m.into)).toEqual(['a.md'])
   expect(plan.rewritten.map((w: any) => w.file)).toEqual(['c.md'])
   expect(plan.removed).toEqual([])
