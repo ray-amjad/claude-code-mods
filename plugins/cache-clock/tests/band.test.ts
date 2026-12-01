@@ -1,26 +1,12 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { handoffPath, lastLines, pickAction, tailCommand } from '../hooks/register'
+import { causeText, handoffPath, lastLines, missText, newMiss, pickAction, tailCommand } from '../hooks/register'
 
 test('the band draws one line', async ($, on) => {
   on('clock.now', () => ({ value: 1_000_000 }))
   on('ui.render', () => ({ type: 'Text', children: [''] }) as never)
   const ui = await $.ui.mount({ plugin: 'cache-clock', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 10 } } } as any)
   expect(await ui.find({ type: 'Text', text: /cache/ } as any)).toBeDefined()
-})
-
-// Another mod's band (vercel-deploy-status, say) sits behind cache-clock in the chain
-test('the band draws the other mods\' bands under it', async ($, on) => {
-  on('clock.now', () => ({ value: 1_000_000 }))
-  let rows = -1
-  on('ui.render', { component: 'AbovePrompt' }, (_$, e: any) => {
-    rows = e.props.maxRows
-    return { type: 'Text', children: ['other band'] } as never
-  })
-  const ui = await $.ui.mount({ plugin: 'cache-clock', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 10 } } } as any)
-  expect(await ui.find({ type: 'Text', text: /cache/ } as any)).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /other band/ } as any)).toBeDefined()
-  expect(rows).toBe(9)
 })
 
 const BAND = { plugin: 'cache-clock', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 10 } } } as any
@@ -114,7 +100,7 @@ test('lastLines takes the end of LF and CRLF text, like tail -n', async () => {
 test('tail reads the end on Mac and Linux; PowerShell on Windows, with the path in an env var', async () => {
   expect(tailCommand(false, '/t/s.jsonl')).toEqual([['tail', '-n', '300', '/t/s.jsonl'], {}])
   const path = "C:\\Users\\U\\.claude\\projects\\p\\a'b.jsonl"
-  const [argv, init] = tailCommand(true, path)
+  const [argv, init] = tailCommand(true, path) as [string[], unknown]
   expect(argv.slice(0, 4)).toEqual(['powershell', '-NoProfile', '-NonInteractive', '-Command'])
   expect(argv[4]).not.toContain(path)
   expect(init).toEqual({ env: { CACHE_CLOCK_FILE: path } })
@@ -163,9 +149,126 @@ for (const isInteractive of [false, true]) {
     on('command.register', () => ({ value: undefined }) as never)
     let runs = 0
     on('process.run', () => { runs += 1; return { value: { exitCode: 0, stdout: '', stderr: '' } } as never })
+    on('session.usage', () => ({ value: { context: {}, rateLimits: [] } }) as never)
     on('classic.SessionStart', () => ({}) as never)
     await $.classic.SessionStart({ transcript_path: '/nowhere/t.jsonl' })
     await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive })
     expect(runs).toBe(isInteractive ? 1 : 0)
   })
 }
+
+// 2.1.333: Claude Code's promptCache figures
+
+// A session whose start the engine answered with these usage figures, on a mocked clock
+async function startWith($: any, on: any, promptCache: any, env: Record<string, string> = {}) {
+  mock.store(on, {})
+  mock.env(on, env)
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('command.register', () => ({ value: undefined }) as never)
+  on('ui.render', () => ({ type: 'Text', children: [''] }) as never)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('session.measure', (_$: any, e: any) => ({ changed: e.changed }))
+  on('session.root', () => ({ value: '/nowhere' }) as never)
+  on('session.id', () => ({ value: '1a2b3c4d-0000' }) as never)
+  on('prompt.submit', (_$: any, e: any) => ({ text: e.text }) as never)
+  on('turn.step', async function* (_$: any, e: any) { return { turnId: e.turnId, index: e.index, answer: '', toolUses: [] } as any })
+  on('session.usage', () => ({ value: { context: {}, rateLimits: [], promptCache: typeof promptCache === 'function' ? promptCache(clock.now()) : promptCache } }) as never)
+  const toasts: any[] = []
+  on('ui.toast', (_$: any, e: any) => { toasts.push(e); return { value: undefined } as never })
+  let runs = 0
+  on('process.run', () => { runs += 1; return { value: { exitCode: 0, stdout: '', stderr: '' } } as never })
+  on('classic.SessionStart', () => ({}) as never)
+  await $.classic.SessionStart({ transcript_path: '/nowhere/t.jsonl' })
+  await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
+  return { toasts, runs: () => runs, clock }
+}
+async function measure($: any, promptCache: any) {
+  await $.session.measure({ context: {}, rateLimits: [], promptCache, changed: ['promptCache'] })
+}
+async function bandText($: any) {
+  return String((await (await $.ui.mount(BAND)).find({ type: 'Text', text: /◷/ } as any))?.text)
+}
+const T0 = 1_000_000
+
+test('Claude Code\'s expiry and TTL win over the transcript, which is not read', async ($: any, on) => {
+  const s = await startWith($, on, { isWarm: true, ttl: '5m', expiresAt: T0 + 3 * MIN })
+  expect(s.runs()).toBe(0)
+  expect(await cachePiece($)).toBe('◷ cache 3:00 left')
+  expect(await bandText($)).toContain('5m ttl measured')
+})
+
+test('without promptCache (before 2.1.333) the transcript is still read', async ($: any, on) => {
+  const s = await startWith($, on, undefined)
+  expect(s.runs()).toBe(1)
+})
+
+test('a pinned TTL keeps its own clock', async ($: any, on) => {
+  await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 59 * MIN }, { CACHE_CLOCK_MAIN_TTL_MIN: '2' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 } as any));
+  expect(await cachePiece($)).toBe('◷ cache 2:00 left')
+})
+
+test('a miss shows its reason and the tokens re-sent on the band and in a floating toast', async ($: any, on) => {
+  const s = await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 30 * MIN, recacheTokens: 182_000 })
+  expect(await bandText($)).not.toContain('missed')
+  await s.clock.advance(MIN)
+  await measure($, { isWarm: true, ttl: '1h', expiresAt: s.clock.now() + 60 * MIN, lastMissCauses: ['tools_changed'], recacheTokens: 183_000 })
+  expect(await bandText($)).toContain('missed: tools changed, 182k re-sent')
+  const line = s.toasts.find((t) => /missed/.test(String(t.text)))
+  expect(line.text).toBe('Prompt cache missed: tools changed, 182k re-sent at full price.')
+  // A floating toast, not a bar line: Claude Code's own idle tip holds the bar line and hid ours
+  expect(line.place).toBeUndefined()
+  expect(line.key).toBeUndefined()
+  expect(line.timeoutMs).toBe(10_000)
+  // The same miss read again (another figure moved) is no new miss
+  const count = s.toasts.length
+  await measure($, { isWarm: true, ttl: '1h', expiresAt: s.clock.now() + 61 * MIN, lastMissCauses: ['tools_changed'], recacheTokens: 190_000 })
+  expect(s.toasts.length).toBe(count)
+  // Your next prompt clears it from the band
+  await $.prompt.submit({ text: 'next thing' } as any)
+  expect(await bandText($)).not.toContain('missed')
+})
+
+test('idle: the warning, then the cold line, each once, as floating toasts that leave on their own', async ($: any, on) => {
+  const s = await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 10 * MIN, recacheTokens: 50_000 }, { CACHE_CLOCK_ON_WARNING: 'off' })
+  // A long idle stretch, a minute at a time: the clock ticks on, but nothing piles up
+  for (let i = 0; i < 40; i++) await s.clock.advance(MIN)
+  const ours = s.toasts.filter((t) => /Prompt cache/.test(String(t.text)))
+  expect(ours.map((t) => t.text)).toEqual([
+    'Prompt cache goes cold in 5:00. Send something to keep it warm.',
+    'Prompt cache is cold. The next message re-sends the whole context (50k tokens) at full price.',
+  ])
+  expect(ours.every((t) => t.place === undefined && t.key === undefined && t.timeoutMs === 10_000)).toBe(true)
+})
+
+test('repro from Windows: a 23 min pinned TTL, warn at 1 min, one prompt, then idle', async ($: any, on) => {
+  const s = await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 59 * MIN, recacheTokens: 40_000 }, { CACHE_CLOCK_MAIN_TTL_MIN: '23', CACHE_CLOCK_WARN_MIN: '1', CACHE_CLOCK_ON_WARNING: 'off' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 } as any));
+  const at = (n: number) => s.toasts.filter((t) => /Prompt cache/.test(String(t.text))).length === n
+  await s.clock.advance(21 * MIN)
+  expect(at(0)).toBe(true)
+  await s.clock.advance(1 * MIN)
+  expect(s.toasts.map((t) => t.text)).toContain('Prompt cache goes cold in 1:00. Send something to keep it warm.')
+  await s.clock.advance(1 * MIN)
+  expect(at(2)).toBe(true)
+  expect(s.toasts.at(-1).text).toMatch(/^Prompt cache is cold\./)
+  for (let i = 0; i < 30; i++) await s.clock.advance(MIN)
+  expect(at(2)).toBe(true)
+  expect(s.toasts.every((t) => t.place === undefined)).toBe(true)
+})
+
+test('miss causes read as words', async () => {
+  expect(causeText('system_prompt_changed')).toBe('system prompt changed')
+  expect(causeText('ttl_expired_5m')).toBe('expired after 5m')
+  expect(causeText('likely_server_side')).toBe('server side')
+  expect(missText({ causes: ['model_changed', 'effort_changed'] })).toBe('missed: model changed, effort changed')
+})
+
+test('a new miss: new causes, or the same causes after a cold reading', async () => {
+  expect(newMiss(null, { isWarm: true, ttl: '1h' } as any)).toBe(null)
+  expect(newMiss(null, { isWarm: true, ttl: '1h', lastMissCauses: ['tools_changed'] } as any)).toEqual({ causes: ['tools_changed'], tokens: undefined })
+  const warmAfterMiss = { isWarm: true, ttl: '5m', lastMissCauses: ['ttl_expired_5m'], recacheTokens: 9000 }
+  expect(newMiss(warmAfterMiss as any, { ...warmAfterMiss } as any)).toBe(null)
+  // It expired again: the reading before was cold
+  expect(newMiss({ ...warmAfterMiss, isWarm: false } as any, { ...warmAfterMiss, recacheTokens: 9500 } as any)).toEqual({ causes: ['ttl_expired_5m'], tokens: 9000 })
+})

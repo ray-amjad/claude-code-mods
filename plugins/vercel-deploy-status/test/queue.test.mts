@@ -16,6 +16,14 @@ import {
   merge,
   findLinkedBelow,
   LABEL_WIDTH,
+  eventsUrl,
+  splitLines,
+  eventText,
+  keepLast,
+  tellMode,
+  shouldTell,
+  failureText,
+  freshFailures,
 } from '../hooks/queue.ts'
 
 let checks = 0
@@ -207,5 +215,46 @@ ok(
   (await walk({ 'C:\\proj': ['web/', 'gone/'], 'C:\\proj/web': ['.vercel/'] }, ['C:\\proj/web/.vercel/project.json'], 'C:\\proj')) === 'C:\\proj/web',
   'walk works from a Windows root, and skips a folder it cannot list',
 )
+
+// --- the streamed build log ------------------------------------------------
+
+ok(eventsUrl('demo-abc.vercel.app') === 'https://api.vercel.com/v3/deployments/demo-abc.vercel.app/events?follow=1&builds=1', 'events URL, personal account')
+ok(eventsUrl('https://demo-abc.vercel.app', 'team_1') === 'https://api.vercel.com/v3/deployments/demo-abc.vercel.app/events?follow=1&builds=1&teamId=team_1', 'events URL drops the scheme and adds the team')
+ok(!eventsUrl('d.vercel.app', 'user_1').includes('teamId'), 'a personal orgId is no team')
+{
+  const a = splitLines('{"a":1}\n{"b"')
+  ok(a.lines.length === 1 && a.rest === '{"b"', 'a line split across two pieces waits for its end')
+  const b = splitLines(a.rest + ':2}\r\n\n')
+  ok(b.lines.length === 1 && b.lines[0] === '{"b":2}' && b.rest === '', 'CRLF and blank lines')
+}
+ok(eventText('{"type":"stdout","payload":{"text":"Building..."}}') === 'Building...', 'event text from payload')
+ok(eventText(JSON.stringify({ type: 'stderr', text: '\u001b[31mError\u001b[39m  ' })) === 'Error', 'older event text, colours and trailing space gone')
+ok(eventText('{"type":"delimiter","payload":{}}') === null, 'a delimiter has no text')
+ok(eventText('not json') === null, 'a broken line is skipped')
+ok(keepLast(['a', 'b'], ['c', 'd'], 3).join() === 'b,c,d', 'keepLast keeps the newest')
+
+// --- telling Claude --------------------------------------------------------
+
+ok(tellMode(undefined) === 'own' && tellMode('all') === 'all' && tellMode('off') === 'off' && tellMode('x') === 'own', 'tellClaude defaults to own')
+{
+  const failed: Deployment = { url: 'u1', name: 'n', state: 'ERROR', target: null, createdAt: 0 }
+  const ready: Deployment = { ...failed, state: 'READY' }
+  ok(shouldTell('own', failed, new Set(['u1'])), 'own: a failed deploy of this session is told')
+  ok(!shouldTell('own', failed, new Set()), 'own: someone else\'s is not')
+  ok(shouldTell('all', failed, new Set()), 'all: any failed deploy is told')
+  ok(!shouldTell('off', failed, new Set(['u1'])), 'off: none is')
+  ok(!shouldTell('all', ready, new Set(['u1'])), 'a deploy that is ready is never told')
+  ok(!shouldTell('all', { ...failed, state: 'CANCELED' }, new Set(['u1'])), 'a canceled deploy is not a failure')
+  const text = failureText('demo', failed, [], '/w')
+  ok(text.includes('failed: https://u1.') && !text.includes('build log:') && text.includes('vercel inspect --logs https://u1` in /w'), 'without a log, the message points at vercel inspect')
+}
+
+{
+  const d = (url: string, state: Deployment['state'], createdAt: number): Deployment => ({ url, name: 'n', state, target: null, createdAt })
+  const list = [d('new', 'ERROR', 200), d('old', 'ERROR', 50), d('ok', 'READY', 200), d('queued', 'ERROR', 300), d('done', 'ERROR', 300)]
+  const rows: Row[] = [{ d: d('queued', 'BUILDING', 300), finishedAt: null }]
+  const got = freshFailures(rows, list, 100, new Set(['done'])).map((x) => x.url)
+  ok(got.join() === 'new', 'freshFailures: failed, new enough, not on the queue, not shown before')
+}
 
 console.log(`ok  ${checks} checks passed`)

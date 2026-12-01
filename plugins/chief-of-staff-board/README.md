@@ -15,6 +15,10 @@ gives each item two buttons: open the thread, or start your answer.
 
 The mod draws and never decides. What goes on the board is up to the agent.
 
+## What's new in 0.1.1
+
+- Bold text uses `weight="bold"`, which replaced the old `bold` prop in Claude Code 2.1.299. On an older version that text is drawn plain.
+
 ## Install
 
 ```

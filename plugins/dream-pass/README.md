@@ -16,6 +16,13 @@ Auto memory only grows. Claude saves a fact, then a near copy of it a week later
 
 It never sends anything to Claude itself. The band, the pane and the toast are for you only.
 
+## What's new in 0.3.0
+
+- It never writes over a memory that changed while it was dreaming. Another session's memory-fork, or Claude saving a memory, can change the folder mid-dream. That file is left as the other writer left it, and the pane says `kept`.
+- Two sessions never dream over one folder at once. The first takes a claim in the mod's store; the other skips.
+- Removals and the undo's backup moves use `$.fs.remove` and `$.fs.rename`. The `rm`, `mv` and PowerShell commands for them are gone.
+- Needs Claude Code 2.1.333 or later.
+
 Sources, patterns and `[[links]]` come from Cognition's [Agent Memory Repo](https://github.com/AgentMemoryRepo/agentmemoryrepo) spec and its description of Devin's Dreaming: *"Spot patterns across sessions and save them as new entries. Merge duplicates, remove outdated entries, and check sources to resolve contradictions."* This mod brings that to Claude Code's own memory folder.
 
 ![MEMORY.md before and after one dream on the example folder: 13 memories with duplicates, an over-long line, a contradicted Heroku note, a past launch plan, a pointer to a missing file and an unlisted file become 9 tidy memories, with the Heroku note rewritten to Fly.io](images/before-after.png)
@@ -68,11 +75,13 @@ Claude Code's own auto memory still saves to your real folder during the demo. S
 
 ## How it works
 
-- `turn.complete` counts the main conversation's turns in `$.store`. Every N turns the gate runs in the background, so the next prompt never waits for it.
+- `turn.complete` counts the main conversation's turns in `$.store`, by compare-and-set. Every N turns the gate runs in the background, so the next prompt never waits for it.
 - The gate's free checks are plain code over `MEMORY.md`. If they find a problem it dreams straight away, with no Haiku call. Otherwise one `$.model.complete` call to Haiku sees the index, each file's frontmatter description and the conversation since the last check, and only an exact `YES` dreams.
 - Before the dream, the mod gathers evidence the fork can't fetch itself, since a fork has no tools. Memories that share a keyword are suspects; for up to 10 of their `originSessionId`s it reads the transcript and keeps the three lines you typed that mention the memory's words. It also keeps the last 1,500 characters you typed in each of the 5 most recent sessions.
 - The dream reads every `*.md` file with `$.fs`, then calls `$.model.fork`. A fork replays the session's own transcript (mostly from the prompt cache) with the files attached. It can't call tools, so its only output is the JSON. With nothing to fork yet, as in a fresh session, it falls back to Sonnet with the files alone.
-- The mod applies the JSON itself: `$.fs.write` for new content and `rm -f` for removals (on Windows, which has no `rm`, a PowerShell `Remove-Item` that gets each path in an environment variable, never in the script), only for bare `*.md` names inside the folder, never deleting `MEMORY.md`. Index lines that point at missing files are dropped in code, whatever the model wrote.
+- The mod applies the JSON itself: `$.fs.write` for new content and `$.fs.remove` for removals, only for bare `*.md` names inside the folder, never deleting `MEMORY.md`. Index lines that point at missing files are dropped in code, whatever the model wrote.
+- Every write and removal is a compare-and-set against the version the dream read (`$.fs.stat`, then `ifVersion`; 0 for a file it thought absent). An edit whose file changed meanwhile is not made, and a merge is all or nothing. `MEMORY.md` is built against the index as it stands at the end, so another session's new line stays, and it is written again if another writer beats that write.
+- A dream takes a claim on the folder in `$.store` (`dreaming:<folder>`), by compare-and-set, and gives it up when it ends. Another session's dream on the same folder skips while the claim stands. A claim over 15 minutes old is a crashed session's and is taken over.
 - `session.compact` starts the dream and returns at once, so compaction is never held up. The dream starts before the transcript is summarized.
 - Claude Code's own auto-dream writes its PID to `.consolidate-lock` in the memory folder while it runs. If that lock is under an hour old and the process is alive, dream-pass skips, so the two never rewrite the folder at once.
 
@@ -104,6 +113,8 @@ They do different jobs: auto-dream is a slow pass across many sessions, dream-pa
 - The fork is judging, so expect the odd merge you disagree with. The backup and `/dream undo` are there for that.
 - On compaction the dream isn't awaited. In testing the fork still saw the full conversation, but that is timing, not a guarantee.
 - The pane's history lives in memory and resets when the mod reloads. The backups stay on disk.
+- Compare-and-set holds against other writers that use it (memory-fork, another dream pass). A plain write by a tool or an editor between the check and the write can still be overwritten.
+- `/dream undo` puts the backup back as it was, over anything saved since the dream.
 - Source checking only works for memories with an `originSessionId` whose transcript still exists. Claude Code adds that id to the memories it saves; older or hand-written ones have none, and the fork judges those from the text alone.
 - A fork needs a response from this session to fork. Typed as the very first prompt, `/dream` falls back to Sonnet with the files and the evidence, but not the conversation.
 
@@ -117,4 +128,4 @@ claude plugin test .
 
 For headless runs, `DREAM_PASS_SYNC=1` waits for the gate and the dream before the turn ends.
 
-Tested with Claude Code 2.1.296.
+Tested with Claude Code 2.1.333 (`claude plugin test`).

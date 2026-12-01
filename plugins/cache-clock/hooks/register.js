@@ -10,16 +10,22 @@ const MIN = 60_000
 
 // State shared by the hooks below
 const cfg = { mainTtl: DEFAULT_MAIN_TTL_MIN * MIN, subTtl: DEFAULT_SUB_TTL_MIN * MIN, warn: DEFAULT_WARN_MIN * MIN, sound: false, pinned: false, onWarning: 'handoff', handoffDir: '' }
-let ttlSource = 'assumed' // 'measured' once we read it from the transcript
+let ttlSource = 'assumed' // 'measured' once Claude Code or the transcript says which TTL
 let mainAt = 0 // when the main session last sent a request (ms)
 let subAt = 0 // when a subagent last sent one
 let warned = false // toast already shown for this warm period
 let wentCold = false // "went cold" already shown
 let working = false // a turn is running
 let handedOff = false // handoff done since the user last sent something
+/** @type {import('claude-code').SessionContextUsage | null} */
 let context = null // { tokens, window, percent } from $.session.usage()
+/** @type {string | null} */
 let transcript = null // path to this session's .jsonl
 let headless = false // -p / SDK session: no band, so skip the transcript reads too
+/** @type {import('claude-code').SessionPromptCache | null} */
+let cache = null // Claude Code's own promptCache figures (2.1.333+), null on older versions
+/** @type {{ causes: import('claude-code').PromptCacheMissCause[], tokens?: number } | null} */
+let miss = null // { causes, tokens } of the newest miss, shown until the user's next prompt
 
 // Read a number of minutes from an env var, or keep the default
 function minutes(value, fallback) {
@@ -50,10 +56,75 @@ async function loadConfig($, options) {
   cfg.onWarning = pickAction(await $.env.get('CACHE_CLOCK_ON_WARNING'), await $.env.get('CACHE_CLOCK_AUTO_HANDOFF'), options?.onWarning)
 }
 
+// On 2.1.333+, Claude Code says itself how the cache stands: warm or not, when
+// it expires, its TTL and why it last missed. Read it from $.session.usage()
+// and session.measure. Older versions leave it out: then the transcript (below).
+export function causeText(cause) {
+  if (cause === 'ttl_expired_5m') return 'expired after 5m'
+  if (cause === 'ttl_expired_1h') return 'expired after 1h'
+  if (cause === 'likely_server_side') return 'server side'
+  return String(cause).replace(/_/g, ' ')
+}
+
+// One line for the band, the toast and /cache-clock: 'missed: tools changed, 182k re-sent'
+export function missText(m) {
+  return 'missed: ' + m.causes.map(causeText).join(', ') + (m.tokens ? ', ' + fmtTokens(m.tokens) + ' re-sent' : '')
+}
+
+// Was this reading a new miss? A new list of causes, or the same list after a
+// reading that was cold (two expiries in a row). Returns the miss, or null.
+// The tokens re-sent are what the reading before said a cold request would cache again.
+export function newMiss(before, after) {
+  const causes = after?.lastMissCauses
+  if (!causes?.length) return null
+  const same = JSON.stringify(before?.lastMissCauses ?? null) === JSON.stringify(causes)
+  if (same && before?.isWarm !== false) return null
+  return { causes, tokens: before?.recacheTokens }
+}
+
+async function readCache($, next) {
+  if (!next) return
+  const before = cache
+  const endBefore = deadline()
+  cache = next
+  if (!cfg.pinned) {
+    cfg.mainTtl = next.ttl === '5m' ? 5 * MIN : 60 * MIN
+    ttlSource = 'measured'
+  }
+  // Claude Code moved the expiry later (a request no turn.step told us of): warn again
+  if (deadline() > endBefore + 1000) { warned = false; wentCold = false }
+  const m = newMiss(before, next)
+  if (m && !headless) {
+    miss = m
+    toast($, 'Prompt cache ' + missText(m) + (m.tokens ? ' at full price.' : '.'))
+  }
+}
+
+// Our notices are floating toasts, not a line on the notification bar
+// (`place: "bar"`): a bar line waits behind Claude Code's own notices that stay
+// until resolved, such as the /remote-control tip it puts there after about
+// 20 idle minutes, so on a real 1h cache the warning never showed and `cache
+// cold` showed only once typing began (seen on Windows, 2.1.333). Each notice
+// fires once: the warning and `cache cold` once per warm stretch, a miss once
+// per new miss, so they do not pile up, and each leaves after its timeout.
+function toast($, text, opts = {}) {
+  $.ui.toast(text, { timeoutMs: opts.timeoutMs ?? 10_000 })
+}
+
+// When the main cache goes cold: Claude Code's expiry where it has one, else
+// the last request plus the TTL. A request in flight has moved neither yet,
+// so the later of the two wins. A pinned TTL (CACHE_CLOCK_MAIN_TTL_MIN) is
+// your own clock, so it ignores Claude Code's.
+function deadline() {
+  const ours = mainAt ? mainAt + cfg.mainTtl : 0
+  if (cfg.pinned || !cache) return ours
+  return Math.max(ours, cache.expiresAt ?? 0)
+}
+
 // The real TTL: each assistant row in the transcript says which cache bucket
 // it wrote to (ephemeral_1h or ephemeral_5m). Read the newest main-thread one.
 async function readTtl($) {
-  if (!transcript || cfg.pinned) return
+  if (!transcript || cfg.pinned || cache) return // Claude Code's own figure wins
   for (const row of (await lastRows($, transcript)).reverse()) {
     if (!row.includes('"cache_creation"')) continue
     let msg
@@ -110,15 +181,16 @@ function fmtTokens(n) {
 
 // Everything the band shows, as plain pieces so /cache-clock can print it too
 function snapshot(now) {
-  const left = mainAt ? mainAt + cfg.mainTtl - now : 0
+  const end = deadline()
+  const left = end ? end - now : 0
   const subLeft = subAt ? subAt + cfg.subTtl - now : 0
   // Colour: green, then yellow in the last quarter, red inside the warning window
   let color = 'green'
-  if (!mainAt || left <= 0) color = 'gray'
+  if (!end || left <= 0) color = 'gray'
   else if (left <= cfg.warn) color = 'red'
   else if (left <= cfg.mainTtl / 4) color = 'yellow'
   const ttl = (cfg.mainTtl >= 60 * MIN ? cfg.mainTtl / (60 * MIN) + 'h' : cfg.mainTtl / MIN + 'm') + ' ttl ' + (cfg.pinned ? 'set' : ttlSource)
-  const cache = !mainAt ? 'cache: no request yet' : left > 0 ? 'cache ' + clock(left) + ' left' : 'cache cold'
+  const cacheText = !end ? 'cache: no request yet' : left > 0 ? 'cache ' + clock(left) + ' left' : 'cache cold'
   let ctx = 'ctx --'
   if (context?.tokens) {
     const pct = context.percent ?? Math.round((context.tokens / context.window) * 100)
@@ -126,11 +198,11 @@ function snapshot(now) {
     ctx = 'ctx ' + fmtTokens(context.tokens) + '/' + fmtTokens(context.window) + ' ' + pct + '% ' + '▰'.repeat(filled) + '▱'.repeat(10 - filled)
   }
   const sub = subLeft > 0 ? 'sub ' + clock(subLeft) : null
-  return { color, cache, ttl, ctx, sub, left }
+  return { color, cache: cacheText, ttl, ctx, sub, left, missed: miss ? missText(miss) : null }
 }
 
 function asText(s) {
-  return [s.cache + ' (' + s.ttl + ')', s.ctx, s.sub].filter(Boolean).join('  |  ')
+  return [s.cache + ' (' + s.ttl + ')', s.missed, s.ctx, s.sub].filter(Boolean).join('  |  ')
 }
 
 // The handoff prompt. The marker lets prompt.submit tell it from the user's own prompts.
@@ -161,33 +233,39 @@ function restartMain(now) {
 async function sideRequest($, e, next) {
   const now = await $.clock.now()
   const asks = e.command !== 'btw' || String(e.args ?? '').trim() !== ''
-  if (asks && mainAt && mainAt + cfg.mainTtl > now) restartMain(now)
+  if (asks && deadline() > now) restartMain(now)
   return next(e)
 }
 
 // Once a second: warn near expiry, note when it goes cold, redraw the band
 async function tick($) {
   const s = snapshot(await $.clock.now())
-  if (mainAt && s.left > 0 && s.left <= cfg.warn && !warned) {
+  const started = deadline() > 0
+  if (started && s.left > 0 && s.left <= cfg.warn && !warned) {
     warned = true
     // Idle and nothing done since the user's last message: act while the cache is warm
     if (cfg.onWarning !== 'off' && !working && !handedOff) {
       handedOff = true
       const file = handoffPath(cfg.handoffDir || (await $.session.root()), await $.session.id())
-      $.ui.toast('Prompt cache goes cold in ' + clock(s.left) + '. No reply, so Claude is writing ' + file.split(/[\\/]/).pop() + ' while it is warm.', { timeoutMs: 10_000 })
+      toast($, 'Prompt cache goes cold in ' + clock(s.left) + '. No reply, so Claude is writing ' + file.split(/[\\/]/).pop() + ' while it is warm.', { timeoutMs: 10_000 })
       $.prompt.submit({ text: handoffText(file) }).catch(() => {}) // waits for idle; don't await in the tick
     } else {
-      $.ui.toast('Prompt cache goes cold in ' + clock(s.left) + '. Send something to keep it warm.', { timeoutMs: 10_000 })
+      toast($, 'Prompt cache goes cold in ' + clock(s.left) + '. Send something to keep it warm.', { timeoutMs: 10_000 })
     }
     if (cfg.sound) $.audio.play({ asset: 'sounds/cooling.wav' }).catch(() => {})
   }
-  if (mainAt && s.left <= 0 && !wentCold) {
+  if (started && s.left <= 0 && !wentCold) {
     wentCold = true
-    $.ui.toast('Prompt cache is cold. The next message re-sends the whole context at full price.')
+    const tokens = cache?.recacheTokens ? ' (' + fmtTokens(cache.recacheTokens) + ' tokens)' : ''
+    toast($, 'Prompt cache is cold. The next message re-sends the whole context' + tokens + ' at full price.', { timeoutMs: 10_000 })
   }
   $.ui.invalidate('ui.render')
 }
 
+/**
+ * @param {import('claude-code').On} on
+ * @param {import('claude-code').PluginOptions} options
+ */
 export function register(on, options) {
   on('session.start', async ($, e, next) => {
     // Headless (-p, SDK): no band, and the timer would submit handoff turns
@@ -195,9 +273,12 @@ export function register(on, options) {
     headless = e.isInteractive === false
     if (headless) return next(e)
     await loadConfig($, options)
-    // classic.SessionStart fires before this, so the transcript path is known: read the TTL here
+    const usage = await $.session.usage()
+    context = usage.context
+    await readCache($, usage.promptCache)
+    // classic.SessionStart fires before this, so the transcript path is known: read the TTL
+    // here, unless Claude Code already said it
     await readTtl($).catch(() => undefined)
-    context = (await $.session.usage()).context
     await $.command.register({ name: 'cache-clock', description: 'Print the cache countdown and context use' })
     $.clock.every(1000, () => tick($))
     return next(e)
@@ -218,7 +299,7 @@ export function register(on, options) {
 
   // A prompt from the user (not our own handoff) re-arms the warning action
   on('prompt.submit', async ($, e, next) => {
-    if (!String(e.text ?? '').includes(HANDOFF_MARKER)) handedOff = false
+    if (!String(e.text ?? '').includes(HANDOFF_MARKER)) { handedOff = false; miss = null }
     return next(e)
   })
 
@@ -242,33 +323,30 @@ export function register(on, options) {
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
 
-  // Context figures, pushed after each turn
+  // Context and prompt cache figures, pushed as they move
   on('session.measure', async ($, e, next) => {
     context = e.context
+    if (!headless) await readCache($, e.promptCache)
     return next(e)
   })
 
-  // The band itself: one line above the prompt, with the other mods' bands drawn under it
+  // The band itself: our own row above the prompt. Each mod has its own row
+  // there (AbovePromptList stacks them), so the other mods' bands are not ours to draw.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    // Our line takes one row, so the bands below get one fewer
-    // A band below that fails must not take ours with it
-    let below = null
-    try { below = await next({ ...e, props: { ...e.props, maxRows: Math.max(0, e.props.maxRows - 1) } }) } catch {}
     const { Box, Text } = $.ui.resolve(e)
     const s = snapshot(await $.clock.now())
     // Pieces in order of importance; drop from the end until it fits one line
-    const pieces = [
-      { text: '◷ ' + s.cache, style: { color: s.color, bold: s.color === 'red' } },
-      { text: s.ctx, style: {} },
-      s.sub && { text: s.sub, style: { dimColor: true } },
-      { text: s.ttl, style: { dimColor: true } },
-    ].filter(Boolean)
+    /** @type {{ text: string, style: Record<string, unknown> }[]} */
+    const pieces = [{ text: '◷ ' + s.cache, style: { color: s.color, weight: s.color === 'red' ? 'bold' : 'regular' } }]
+    if (s.missed) pieces.push({ text: s.missed, style: { color: 'yellow' } })
+    pieces.push({ text: s.ctx, style: {} })
+    if (s.sub) pieces.push({ text: s.sub, style: { dimColor: true } })
+    pieces.push({ text: s.ttl, style: { dimColor: true } })
     const SEP = '  ·  '
     while (pieces.length > 1 && pieces.map((p) => p.text).join(SEP).length > e.props.bodyColumns) pieces.pop()
     const parts = pieces.flatMap((p, i) => i ? [h(Text, { dimColor: true }, SEP), h(Text, p.style, p.text)] : [h(Text, p.style, p.text)])
-    const line = h(Box, {}, h(Text, { wrap: 'truncate-end' }, ...parts))
-    return below ? h(Box, { flexDirection: 'column' }, line, below) : line
+    return /** @type {import('claude-code').RenderElement} */ (h(Box, {}, h(Text, { wrap: 'truncate-end' }, ...parts)))
   })
 
   on('command.run', { command: 'cache-clock' }, async ($) => {

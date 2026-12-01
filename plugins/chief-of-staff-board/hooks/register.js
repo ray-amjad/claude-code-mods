@@ -67,13 +67,13 @@ export const register = (on, options) => {
         const b = await read($, board);
         const cols = Math.max(24, e.props.bodyColumns ?? 40);
         const group = (title, color, items, opts) => (<Box flexDirection="column" marginTop={1}>
-        <Text bold color={color}>
+        <Text weight="bold" color={color}>
           {title} · {items.length}
         </Text>
         {items.length === 0 && <Text dimColor> nothing</Text>}
         {items.slice(0, opts.max).map(it => (<Box flexDirection="column" key={`${title}-${it.id}-${it.title}`}>
             <Text dimColor={opts.dim} wrap="wrap">
-              {it.id ? <Text bold>{it.id} </Text> : ''}
+              {it.id ? <Text weight="bold">{it.id} </Text> : ''}
               {it.title}
             </Text>
             {it.note && !opts.dim && (<Text dimColor wrap="wrap">

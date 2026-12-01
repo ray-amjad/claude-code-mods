@@ -4,11 +4,25 @@ Pins the Vercel deploy queue of the linked project under the prompt. Every
 deploy that is queued, building or just finished gets one line, with its
 phase, its target, its branch, how long it has run, and the commit subject.
 
-It never starts a turn and never writes to the transcript. It polls the
-`vercel` CLI on your machine and draws the answer. You keep working, and the
-deploy sits in the corner of your eye.
+It polls the `vercel` CLI on your machine and draws the answer. You keep
+working, and the deploy sits in the corner of your eye. When a deploy that
+Claude pushed fails, it tells Claude, so Claude can fix it while it is still
+working. That is the only thing it ever sends to Claude, and you can turn it
+off.
 
 Does nothing in -p / SDK sessions.
+
+## What's new in 1.1.1
+
+- When a deploy fails, Claude is told in its running turn, with the end of
+  the build log. By default only for a deploy that a push, merge or deploy in
+  this session started. The `tellClaude` setting changes that.
+- With a Vercel token, it follows each build's log as it arrives. The band
+  shows the newest line under the deploy, and the deploy's line changes the
+  moment the build ends, not at the next poll.
+
+Both need Claude Code 2.1.333 or later. On an older version the band works
+as before.
 
 ## Install
 
@@ -92,16 +106,56 @@ lands. The "waiting for a deploy" line then holds for up to 6 minutes. If no
 deploy appears in that window, the block clears and the poll goes back to the
 idle rate.
 
-The three commands are matched in the `Bash` tool call's command string. A
+The three commands are matched in the command of a `Bash`, `PowerShell`
+or `Monitor` tool call. A
 push you type into a different terminal is not seen. The next idle poll picks
 that deploy up anyway, up to 60 seconds later.
+
+## When a deploy fails
+
+At the poll that sees a deploy go to `Error`, the mod sends Claude one
+message with `$.prompt.submit({ wait: false })`. If Claude is working, the
+message enters that turn at its next step. If Claude is idle, it starts a
+turn. The message names the deploy, its branch and commit, and the URL. It
+carries the last 30 lines of the build log when the log was streamed, and
+always the `vercel inspect --logs` command for the whole log. Claude is told
+once per deploy.
+
+A build can fail before any poll saw it in flight, so the first poll sees it
+already in `Error`. It is still reported: under `own` when it is newer than
+the push that was waiting, under `all` when it is newer than the session.
+
+`tellClaude` decides which failures:
+
+- `own` (the default): only a deploy that showed up while a `git push`,
+  `gh pr merge` or `vercel deploy` from this session was waiting for one.
+  Those count from the `Bash` tool, the `PowerShell` tool (Windows) and
+  `Monitor`.
+  Those are Claude's own pushes, so the fix is Claude's to make.
+- `all`: any failed deploy of the project, a teammate's too.
+- `off`: never. The band and the toast still show it.
+
+## The build log, streamed
+
+With a Vercel token, each deploy in flight gets its build log from the
+Vercel API (`/v3/deployments/<url>/events?follow=1`), read as it arrives with
+`$.http.stream`. The newest line shows under the deploy's row. When the
+stream ends, the build is over, so the mod polls at once. A deploy with a live
+stream needs no 15-second poll; the active rate stays on only while a push is
+waiting for its deploy, or a deploy has no stream.
+
+Give the token as the `vercelToken` setting (kept in secure storage) or the
+`VERCEL_TOKEN` environment variable. Make one at vercel.com/account/tokens.
+Without a token the mod polls `vercel ls` as before, and a failure message
+points Claude at `vercel inspect --logs`. A token Vercel refuses turns the
+stream off for the session, with one line in the debug log.
 
 ## The three hooks
 
 | Event | What it does |
 | --- | --- |
 | `session.start` | Finds the `.vercel/project.json` link, reads the project name, and starts the poll loop. If there is no link file, it logs one line and goes quiet for the session |
-| `tool.call` on `Bash` | Waits for the command to finish. If the command was a push, a merge or a deploy, it wakes the poll loop |
+| `tool.call` on `Bash`, `PowerShell`, `Monitor` | Waits for the command to finish. If the command was a push, a merge or a deploy, it wakes the poll loop |
 | `ui.render` on `AbovePrompt` | Draws the header and the rows from the last poll. A 1-second tick keeps the clocks moving between polls |
 
 The poll runs `vercel ls --format json --non-interactive` from the linked
@@ -141,6 +195,8 @@ is not read.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `vercelBin` | `vercel` | The executable to run. Set a full path if your shell's `PATH` and Claude Code's differ |
+| `tellClaude` | `own` | Which failed deploys Claude is told about: `own`, `all` or `off` (see above) |
+| `vercelToken` | none | A Vercel token, to stream build logs. `VERCEL_TOKEN` works too |
 | `activePollSeconds` | `15` | How often to ask Vercel while a deploy is in flight, or a push is waiting on one |
 | `idlePollSeconds` | `60` | How often to ask Vercel while nothing is in flight |
 | `holdFinishedMinutes` | `5` | How long a finished deploy keeps its line |
@@ -158,15 +214,22 @@ When you run it with `--plugin-dir` instead of installing it, the key is
 - One project per session. The first link file found is the one polled.
 - The toast on start and on finish uses the terminal's toast slot, so a toast
   from another plugin can push it out.
+- `own` ties a deploy to a push by time: a deploy that appears while a push
+  from this session is waiting counts as that push's. A teammate's deploy that
+  lands in the same minutes counts too.
+- A build stream lasts ten minutes at most (Claude Code's limit). A longer
+  build opens a new one, which starts its log over.
 
 ## Layout
 
 ```
 hooks/deploy-status.tsx   the three hooks and the JSX; imports ./queue.ts
 hooks/queue.ts            everything with no UI in it: types, the wake regex,
-                          the formatters, and the merge of one poll into the
-                          next queue. Imports nothing
-test/queue.test.mts       58 checks on queue.ts, on bare Node
+                          the formatters, the merge of one poll into the
+                          next queue, the build log parser and the failure
+                          message. Imports nothing
+test/queue.test.mts       77 checks on queue.ts, on bare Node
+tests/*.test.ts           the hooks, under `claude plugin test`
 ```
 
 Three rules of this runtime, learned the hard way and marked in the code:
@@ -185,6 +248,7 @@ Run the checks from the root of the repo:
 ```bash
 node --experimental-strip-types plugins/vercel-deploy-status/test/queue.test.mts
 claude plugin validate plugins/vercel-deploy-status
+claude plugin test plugins/vercel-deploy-status
 ```
 
 See it live. From a repo with a `.vercel/project.json`:

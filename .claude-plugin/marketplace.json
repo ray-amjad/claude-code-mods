@@ -7,14 +7,14 @@
   },
   "metadata": {
     "description": "Ray Amjad's Claude Code mods: panes, bands, prompt guards and memory tools, each one installable on its own.",
-    "version": "2.2.0"
+    "version": "2.3.0"
   },
   "plugins": [
     {
       "name": "cache-clock",
       "source": "./plugins/cache-clock",
       "description": "A one-line band above the prompt: context used, and a countdown until the prompt cache goes cold",
-      "version": "0.5.5",
+      "version": "0.6.1",
       "author": {
         "name": "Ray Amjad"
       },
@@ -24,7 +24,7 @@
       "name": "chief-of-staff-board",
       "source": "./plugins/chief-of-staff-board",
       "description": "A side pane for a coordinator session: what is waiting on you, ready for review, in flight and handled, drawn from a JSON file your coordinator agent keeps current",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "author": {
         "name": "Ray Amjad"
       },
@@ -54,7 +54,7 @@
       "name": "dream-pass",
       "source": "./plugins/dream-pass",
       "description": "A dreaming pass over Claude's memory folder: merges duplicates, rewrites stale entries, removes dead ones and tidies MEMORY.md, with a backup and undo",
-      "version": "0.2.3",
+      "version": "0.3.0",
       "author": {
         "name": "Ray Amjad"
       },
@@ -64,7 +64,7 @@
       "name": "jev-skill-suggestion",
       "source": "./plugins/jev-skill-suggestion",
       "description": "Scores every skill against your prompt with TypeSafe Jev as you type; observe, block or steer skill loading",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "author": {
         "name": "Ray Amjad"
       },
@@ -74,7 +74,7 @@
       "name": "memory-fork",
       "source": "./plugins/memory-fork",
       "description": "After each turn Haiku decides whether memory needs a change; a tool-less fork of the session drafts it and the mod writes it, with a band and a pane showing what changed",
-      "version": "0.3.4",
+      "version": "0.4.0",
       "author": {
         "name": "Ray Amjad"
       },
@@ -114,7 +114,7 @@
       "name": "vercel-deploy-status",
       "source": "./plugins/vercel-deploy-status",
       "description": "Pins the Vercel deploy queue of the linked project under the prompt: every deploy queued, building or just finished, with its phase and elapsed time",
-      "version": "1.0.5",
+      "version": "1.1.1",
       "author": {
         "name": "Ray Amjad"
       },

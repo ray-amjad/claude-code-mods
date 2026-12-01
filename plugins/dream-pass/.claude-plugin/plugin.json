@@ -1,10 +1,11 @@
 {
   "name": "dream-pass",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "A dreaming pass over Claude's memory folder: merges duplicates, rewrites stale entries, removes dead ones and tidies MEMORY.md, with a backup and undo",
   "author": { "name": "Ray Amjad", "url": "https://github.com/ray-amjad" },
   "repository": "https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/dream-pass",
   "license": "MIT",
+  "engines": { "claude-code": ">=2.1.333" },
   "userConfig": {
     "everyTurns": { "type": "number", "title": "Check every N turns", "description": "Turns between periodic checks (free index checks and a Haiku gate; a dream only when they say so)", "default": 20 },
     "memoryDir": { "type": "string", "title": "Memory folder", "description": "Leave empty to use Claude Code's own auto-memory folder for this project", "default": "" }

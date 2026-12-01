@@ -56,24 +56,6 @@ const memoryDir = async ($: EngineInterface) => {
   return `${config}/projects/${slug}/memory`
 }
 
-// $.fs has no remove, so a command deletes. A native Windows terminal has no
-// rm, and node is not promised there, so PowerShell does it, which every
-// Windows has. The paths go in an env var, never in the script, so nothing in
-// a path can run as code.
-export const removeCommand = (isWindows: boolean, paths: string[]): [string[], { env?: Record<string, string> }] =>
-  isWindows
-    ? [
-        [
-          'powershell',
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'foreach ($p in ($env:MEMORY_FORK_PATHS -split "`n")) { if ($p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }',
-        ],
-        { env: { MEMORY_FORK_PATHS: paths.join('\n') } },
-      ]
-    : [['rm', '-f', ...paths], {}]
-
 // C:\x, C:/x, or a share: \\server\x or //server/x
 const WINDOWS_PATH = /^([A-Za-z]:[\\/]|\\\\|\/\/)/
 
@@ -88,15 +70,100 @@ export const isInside = (path: string, dir: string) => {
 const memoryFiles = async ($: EngineInterface, dir: string): Promise<FsEntry[]> =>
   (await $.fs.list(dir).catch(() => [])).filter(one => one.kind === 'file' && one.name.endsWith('.md'))
 
-const readMemory = async ($: EngineInterface, dir: string) =>
+// One memory file as read: its text, and the version it stood at (stat first,
+// then read, so a write in between shows as a version that no longer stands).
+type Held = { text: string; version?: number }
+
+const readOne = async ($: EngineInterface, path: string): Promise<Held | null> => {
+  try {
+    const { version } = await $.fs.stat(path)
+    return { text: await $.fs.read(path), version }
+  } catch {
+    return null
+  }
+}
+
+const readHeld = async ($: EngineInterface, dir: string) =>
   new Map(
-    await Promise.all(
-      (await memoryFiles($, dir)).map(async one => [one.name, await $.fs.read(`${dir}/${one.name}`)] as const),
-    ),
+    (
+      await Promise.all((await memoryFiles($, dir)).map(async one => [one.name, await readOne($, `${dir}/${one.name}`)] as const))
+    ).filter((pair): pair is readonly [string, Held] => pair[1] !== null),
   )
+
+const texts = (held: Map<string, Held>): Snapshot => new Map([...held].map(([name, one]) => [name, one.text]))
+
+const readMemory = async ($: EngineInterface, dir: string) => texts(await readHeld($, dir))
 
 // File name to content. Memory files are small, so the whole folder is read before and after the fork.
 type Snapshot = Map<string, string>
+
+// MEMORY.md is one line per memory, and every write touches it, so two writers
+// meet there most. Their changes merge line by line: the lines the fork
+// removed from what it read go, the lines it added come in after the lines
+// that stand now, and the other writer's lines stay.
+export const mergeIndex = (base: string, ours: string, theirs: string) => {
+  const baseLines = new Set(toLines(base))
+  const ourLines = toLines(ours)
+  const removed = new Set([...baseLines].filter(line => !ourLines.includes(line)))
+  const kept = toLines(theirs).filter(line => !removed.has(line))
+  const added = ourLines.filter(line => !baseLines.has(line) && !kept.includes(line))
+
+  return [...kept, ...added].join('\n') + '\n'
+}
+
+// Writes `text` only while the file stands where it was read: 0 for a file the
+// fork thought absent. A file another session changed meanwhile is a miss.
+const writeIfSame = async ($: EngineInterface, path: string, text: string, held: Held | undefined) => {
+  if (held && held.version === undefined) {
+    await $.fs.write(path, text) // nothing to condition on (a hook answered the stat without a version)
+    return true
+  }
+  return (await $.fs.write(path, text, { ifVersion: held?.version ?? 0 })).isSet
+}
+
+const MAX_TRIES = 3
+
+// Puts one fork's answer on disk without clobbering another writer (a parallel
+// session's memory-fork, a dream pass): every write and removal is a
+// compare-and-set against the version the fork read. A miss on MEMORY.md merges
+// and tries again; a miss on any other file returns 'conflict', leaving the
+// index alone, so the caller can draft again from the files as they stand.
+export const applyOps = async (
+  $: EngineInterface,
+  dir: string,
+  ops: ReturnType<typeof parseOps>,
+  before: Map<string, Held>,
+): Promise<'done' | 'conflict'> => {
+  const index = ops.write.find(one => one.name === 'MEMORY.md')
+  for (const one of ops.write) {
+    if (one === index) continue
+    if (!(await writeIfSame($, `${dir}/${one.name}`, one.content, before.get(one.name)))) return 'conflict'
+  }
+  for (const name of ops.delete) {
+    const held = before.get(name)
+    if (!held) continue // it was never there
+    const path = `${dir}/${name}`
+    if (held.version === undefined) {
+      await $.fs.remove(path).catch(() => undefined)
+      continue
+    }
+    const gone = await $.fs.remove(path, { ifVersion: held.version }).catch(() => ({ isDeleted: false, version: -1 }))
+    if (!gone.isDeleted && gone.version !== 0) return 'conflict' // changed meanwhile (version 0: already gone)
+  }
+  if (!index) return 'done'
+
+  const path = `${dir}/MEMORY.md`
+  const base = before.get('MEMORY.md')
+  let held = base
+  let text = index.content
+  for (let tries = 0; tries < MAX_TRIES; tries++) {
+    if (await writeIfSame($, path, text, held)) return 'done'
+    // Another writer changed the index after the fork read it: merge onto theirs
+    held = (await readOne($, path)) ?? undefined
+    text = mergeIndex(base?.text ?? '', index.content, held?.text ?? '')
+  }
+  return 'conflict'
+}
 
 const toLines = (text: string) => (text === '' ? [] : text.replace(/\n$/, '').split('\n'))
 
@@ -192,24 +259,25 @@ async function classifyAndFork($: EngineInterface, id: string) {
 
   const reason = line.replace(/^UPDATE:?\s*/, '')
   await setRun($, id, { status: 'forking', reason })
-  const before = await readMemory($, dir)
-  const reply = await $.model.fork({ prompt: writerPrompt(reason, before) })
-  if (!reply.isAnswered) return setRun($, id, { status: 'failed', reason: `fork: ${reply.reason}` })
+  const first = await readHeld($, dir)
+  // Another session can change a memory file while the fork drafts. Then the
+  // fork drafts again from the files as they stand, once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = attempt === 0 ? first : await readHeld($, dir)
+    const reply = await $.model.fork({ prompt: writerPrompt(reason, texts(before)) })
+    if (!reply.isAnswered) return setRun($, id, { status: 'failed', reason: `fork: ${reply.reason}` })
 
-  let ops: ReturnType<typeof parseOps>
-  try {
-    ops = parseOps(reply.text)
-  } catch {
-    return setRun($, id, { status: 'failed', reason: 'fork did not answer with JSON' })
+    let ops: ReturnType<typeof parseOps>
+    try {
+      ops = parseOps(reply.text)
+    } catch {
+      return setRun($, id, { status: 'failed', reason: 'fork did not answer with JSON' })
+    }
+    if ((await applyOps($, dir, ops, before)) === 'done') {
+      return setRun($, id, { status: 'done', changes: diff(texts(first), await readMemory($, dir)) })
+    }
   }
-  for (const one of ops.write) await $.fs.write(`${dir}/${one.name}`, one.content)
-  if (ops.delete.length > 0) {
-    const paths = ops.delete.map(name => `${dir}/${name}`)
-    const [argv, init] = removeCommand((await $.env.get('OS')) === 'Windows_NT', paths)
-    await $.process.run(argv, init)
-  }
-
-  await setRun($, id, { status: 'done', changes: diff(before, await readMemory($, dir)) })
+  await setRun($, id, { status: 'failed', reason: 'another session kept changing memory; try next turn', changes: diff(texts(first), await readMemory($, dir)) })
 }
 
 export const register: Register = on => {
@@ -244,11 +312,15 @@ export const register: Register = on => {
     }
   })
 
+  // MultiEdit is not in every build's tool table (2.1.333's has none), so its
+  // name is not a type there; the matcher still takes it for builds that do.
+  // @ts-expect-error MultiEdit is missing from this build's tool names
   on('tool.call', { tool: ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'] }, async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     const dir = await memoryDir($)
+    const input = e as unknown as { file_path?: unknown; notebook_path?: unknown }
 
-    return isInside(String(e.file_path || e.notebook_path || ''), dir)
+    return isInside(String(input.file_path || input.notebook_path || ''), dir)
       ? { deny: 'memory-fork: memory is written by the background fork at the end of the turn, not by the main session.' }
       : next(e)
   }).catch(($, e, next) => next(e))
@@ -257,7 +329,11 @@ export const register: Register = on => {
     const result = await next(e)
     if (e.agentId === undefined && e.reason === 'answer') {
       const work = consider($).catch(() => undefined)
-      // A -p run exits when the hook returns, so MEMORY_FORK_WAIT=1 holds it open until the write lands
+      // waitUntil does not hold the fork today: on 2.1.333 a -p run exits a few
+      // ms after this and nothing is written, since the fork cannot run once
+      // the conversation is over. A -p run needs MEMORY_FORK_WAIT=1, which
+      // holds the turn itself open until the write lands.
+      $.session.waitUntil(work, { label: 'memory write' })
       if ((await $.env.get('MEMORY_FORK_WAIT')) === '1') await work
     }
 
@@ -315,7 +391,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         <Box>
-          <Text bold>
+          <Text weight="bold">
             {touched.size} {touched.size === 1 ? 'memory' : 'memories'} changed this session{'  '}
           </Text>
           <Text color="green">+{session.added}</Text>

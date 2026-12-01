@@ -382,13 +382,13 @@ export const register: Register = (on, options) => {
         <Box>
           <Box flexGrow={1}>
             <Text wrap="truncate-end">
-              <Text bold color="magenta">
+              <Text weight="bold" color="magenta">
                 Jev
               </Text>
               <Text dimColor> {current}</Text>
               {result && (
                 <Text>
-                  {' '}· gate <Text bold>{result.gate.toFixed(2)}</Text> ·{' '}
+                  {' '}· gate <Text weight="bold">{result.gate.toFixed(2)}</Text> ·{' '}
                   {result.winner ? (
                     <Text color="green">
                       {current === 'block' ? 'would load' : current === 'steer' ? 'loads' : 'pick'} {result.winner}

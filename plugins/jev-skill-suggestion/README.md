@@ -35,6 +35,10 @@ Get a key from the [TypeSafe console](https://console.typesafe.ai/keys). The mod
 
 Each prompt you type is sent to `api.typesafe.ai` along with your skills' names, descriptions, and the first 700 characters of the top three `SKILL.md` files.
 
+## What's new in 0.2.4
+
+- Bold text uses `weight="bold"`, which replaced the old `bold` prop in Claude Code 2.1.299. On an older version that text is drawn plain.
+
 ## Install
 
 ```
