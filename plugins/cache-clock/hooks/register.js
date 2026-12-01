@@ -96,19 +96,19 @@ async function readCache($, next) {
   const m = newMiss(before, next)
   if (m && !headless) {
     miss = m
-    toast($, 'Prompt cache ' + missText(m) + (m.tokens ? ' at full price.' : '.'), { priority: 'low', timeoutMs: 10_000 })
+    toast($, 'Prompt cache ' + missText(m) + (m.tokens ? ' at full price.' : '.'))
   }
 }
 
-// One line of ours on the notification bar: the warning, cold and miss lines
-// replace each other instead of stacking. A version before 2.1.333 refuses
-// the bar's options, so it gets the plain toast.
+// Our notices are floating toasts, not a line on the notification bar
+// (`place: "bar"`): a bar line waits behind Claude Code's own notices that stay
+// until resolved, such as the /remote-control tip it puts there after about
+// 20 idle minutes, so on a real 1h cache the warning never showed and `cache
+// cold` showed only once typing began (seen on Windows, 2.1.333). Each notice
+// fires once: the warning and `cache cold` once per warm stretch, a miss once
+// per new miss, so they do not pile up, and each leaves after its timeout.
 function toast($, text, opts = {}) {
-  try {
-    $.ui.toast(text, { place: 'bar', key: 'cache-clock', ...opts })
-  } catch {
-    $.ui.toast(text, { timeoutMs: opts.timeoutMs })
-  }
+  $.ui.toast(text, { timeoutMs: opts.timeoutMs ?? 10_000 })
 }
 
 // When the main cache goes cold: Claude Code's expiry where it has one, else

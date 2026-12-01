@@ -208,7 +208,7 @@ test('a pinned TTL keeps its own clock', async ($: any, on) => {
   expect(await cachePiece($)).toBe('◷ cache 2:00 left')
 })
 
-test('a miss shows its reason and the tokens re-sent on the band and in one bar line', async ($: any, on) => {
+test('a miss shows its reason and the tokens re-sent on the band and in a floating toast', async ($: any, on) => {
   const s = await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 30 * MIN, recacheTokens: 182_000 })
   expect(await bandText($)).not.toContain('missed')
   await s.clock.advance(MIN)
@@ -216,8 +216,10 @@ test('a miss shows its reason and the tokens re-sent on the band and in one bar 
   expect(await bandText($)).toContain('missed: tools changed, 182k re-sent')
   const line = s.toasts.find((t) => /missed/.test(String(t.text)))
   expect(line.text).toBe('Prompt cache missed: tools changed, 182k re-sent at full price.')
-  expect(line.place).toBe('bar')
-  expect(line.key).toBe('cache-clock')
+  // A floating toast, not a bar line: Claude Code's own idle tip holds the bar line and hid ours
+  expect(line.place).toBeUndefined()
+  expect(line.key).toBeUndefined()
+  expect(line.timeoutMs).toBe(10_000)
   // The same miss read again (another figure moved) is no new miss
   const count = s.toasts.length
   await measure($, { isWarm: true, ttl: '1h', expiresAt: s.clock.now() + 61 * MIN, lastMissCauses: ['tools_changed'], recacheTokens: 190_000 })
@@ -227,16 +229,32 @@ test('a miss shows its reason and the tokens re-sent on the band and in one bar 
   expect(await bandText($)).not.toContain('missed')
 })
 
-test('the warning, then the cold line, on one bar key: the second replaces the first', async ($: any, on) => {
+test('idle: the warning, then the cold line, each once, as floating toasts that leave on their own', async ($: any, on) => {
   const s = await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 10 * MIN, recacheTokens: 50_000 }, { CACHE_CLOCK_ON_WARNING: 'off' })
-  await s.clock.advance(6 * MIN)
-  await s.clock.advance(5 * MIN)
+  // A long idle stretch, a minute at a time: the clock ticks on, but nothing piles up
+  for (let i = 0; i < 40; i++) await s.clock.advance(MIN)
   const ours = s.toasts.filter((t) => /Prompt cache/.test(String(t.text)))
   expect(ours.map((t) => t.text)).toEqual([
     'Prompt cache goes cold in 5:00. Send something to keep it warm.',
     'Prompt cache is cold. The next message re-sends the whole context (50k tokens) at full price.',
   ])
-  expect(ours.every((t) => t.place === 'bar' && t.key === 'cache-clock')).toBe(true)
+  expect(ours.every((t) => t.place === undefined && t.key === undefined && t.timeoutMs === 10_000)).toBe(true)
+})
+
+test('repro from Windows: a 23 min pinned TTL, warn at 1 min, one prompt, then idle', async ($: any, on) => {
+  const s = await startWith($, on, { isWarm: true, ttl: '1h', expiresAt: T0 + 59 * MIN, recacheTokens: 40_000 }, { CACHE_CLOCK_MAIN_TTL_MIN: '23', CACHE_CLOCK_WARN_MIN: '1', CACHE_CLOCK_ON_WARNING: 'off' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 } as any));
+  const at = (n: number) => s.toasts.filter((t) => /Prompt cache/.test(String(t.text))).length === n
+  await s.clock.advance(21 * MIN)
+  expect(at(0)).toBe(true)
+  await s.clock.advance(1 * MIN)
+  expect(s.toasts.map((t) => t.text)).toContain('Prompt cache goes cold in 1:00. Send something to keep it warm.')
+  await s.clock.advance(1 * MIN)
+  expect(at(2)).toBe(true)
+  expect(s.toasts.at(-1).text).toMatch(/^Prompt cache is cold\./)
+  for (let i = 0; i < 30; i++) await s.clock.advance(MIN)
+  expect(at(2)).toBe(true)
+  expect(s.toasts.every((t) => t.place === undefined)).toBe(true)
 })
 
 test('miss causes read as words', async () => {
