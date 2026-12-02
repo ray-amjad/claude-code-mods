@@ -1004,3 +1004,183 @@ test('an escaped .env value is hidden both as the file holds it and as it means'
   expect(out).not.toContain(held)
   expect(out).not.toContain(value)
 })
+
+// PowerShell is the shell Claude uses on Windows: it gets the same guard,
+// .env learning and restore rules as Bash
+for (const [name, command, isBlocked] of [
+  ['PowerShell: git add of .env is refused', 'git add .env', true],
+  ['PowerShell: git add -f of .env.local is refused', 'git add -f .env.local', true],
+  ['PowerShell: Get-Content .env runs', 'Get-Content .env', false],
+  ['PowerShell: git status runs', 'git status', false],
+] as [string, string, boolean][]) {
+  test(name, async ($, on) => {
+    stubs(on)
+    expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(isBlocked)
+  })
+}
+
+test('PowerShell: a commit with a staged .env is refused', async ($, on) => {
+  stubs(on, { staged: '.env\n' })
+  expect(Boolean((await call($, { tool: 'PowerShell', command: 'git commit -m "wip"' })).deny)).toBe(true)
+})
+
+test('PowerShell: reading a .env by a Windows path hides its weak values', async ($, on) => {
+  stubs(on, { output: `connected as ${WEAK}`, dotenv: `DB_PASSWORD=${WEAK}\n` })
+  const out = String((await call($, { tool: 'PowerShell', command: 'Get-Content config\\.env' })).result)
+  expect(out).not.toContain(WEAK)
+})
+
+// The placeholder Claude sees for a key that a tool printed
+async function tagFor($: any, tool: string): Promise<string> {
+  return String((await call($, { tool, command: 'Get-Content key.txt' })).result).match(/\[REDACTED-SECRET-[0-9a-f]{8}\]/)![0]
+}
+
+test('PowerShell: a placeholder in a command becomes the real value when it runs', async ($, on) => {
+  const seen: string[] = []
+  stubs(on, { output: `key is ${STRIPE}`, seen })
+  const tag = await tagFor($, 'PowerShell')
+  await call($, { tool: 'PowerShell', command: `Invoke-RestMethod https://api.stripe.com/v1/balance -Headers @{ Authorization = "Bearer ${tag}" }` })
+  expect(seen.at(-1)).toContain(STRIPE)
+})
+
+for (const [name, publish] of [
+  ['git commit', (t: string) => `git commit -m "rotate ${t}"`],
+  ['git.exe commit', (t: string) => `git.exe commit -m "rotate ${t}"`],
+  ['a quoted git.exe path', (t: string) => `& "C:\\Program Files\\Git\\cmd\\git.exe" commit -m "rotate ${t}"`],
+  ['gh.exe pr create', (t: string) => `gh.exe pr create --body "rotate ${t}"`],
+  ['Git commit', (t: string) => `Git commit -m "rotate ${t}"`],
+  ['GH.EXE pr create', (t: string) => `GH.EXE pr create --body "rotate ${t}"`],
+  ['a commit split by a backtick line break', (t: string) => `git \`\ncommit -m "rotate ${t}"`],
+  ['git -C with a quoted path holding spaces', (t: string) => `git -C "C:\\Users\\me\\OneDrive - Studio\\proj" commit -m "rotate ${t}"`],
+  ['git -C with a doubled apostrophe in its path', (t: string) => `git -C 'C:\\Work\\O''Brien Studio' tag -a v1 -m "rotate ${t}"`],
+  ['git --% tag', (t: string) => `git --% tag -a v1 -m "rotate ${t}"`],
+  ['Start-Process gh', (t: string) => `Start-Process gh -ArgumentList 'pr','create','--body',"rotate ${t}"`],
+  ['an assigned Start-Process gh', (t: string) => `$p = Start-Process -PassThru gh -ArgumentList 'pr','create','--body',"rotate ${t}"`],
+  ['an indented Start-Process gh', (t: string) => `  Start-Process gh -ArgumentList 'pr','create','--body',"rotate ${t}"`],
+  ['Start-Process over lines', (t: string) => `Start-Process \`\n  -FilePath gh \`\n  -ArgumentList 'pr','create','--body',"rotate ${t}"`],
+  ['Start-Process with gh after a multi-line @(...)', (t: string) => `Start-Process -ArgumentList @(\n  'pr','create','--body',"rotate ${t}"\n) -FilePath gh`],
+  ['a program named by an environment variable', (t: string) => `Start-Process -FilePath $env:PUBLISHER_EXE -ArgumentList 'pr','create','--body',"rotate ${t}"`],
+  ['saps gh', (t: string) => `saps gh -ArgumentList 'pr','create','--body',"rotate ${t}"`],
+  ['gh with splatted arguments', (t: string) => `$a = @('pr','create','--body',"rotate ${t}"); gh @a`],
+  ['an assigned saps gh', (t: string) => `$prArgs = @('pr','create','--body',"rotate ${t}"); $p = saps -PassThru gh -ArgumentList $prArgs`],
+  ['gh -R with splatted arguments', (t: string) => `$a = @('pr','create','--body',"rotate ${t}"); gh -R me/repo @a`],
+  ['gh given an argument array', (t: string) => `$a = @('pr','create','--body',"rotate ${t}"); gh $a`],
+] as [string, (t: string) => string][]) {
+  test(`PowerShell: a placeholder in ${name} stays a placeholder`, async ($, on) => {
+    const seen: string[] = []
+    stubs(on, { output: `key is ${STRIPE}`, seen })
+    const tag = await tagFor($, 'PowerShell')
+    await call($, { tool: 'PowerShell', command: publish(tag) })
+    expect(seen.at(-1)).toContain(tag)
+    expect(seen.at(-1)).not.toContain(STRIPE)
+  })
+}
+
+// Ordinary commands that only mention start, or a word like Git, still get the real value
+for (const [tool, run] of [
+  ['PowerShell', (t: string) => `$env:STRIPE_KEY = "${t}"; node server.js; Start-Sleep 2`],
+  ['PowerShell', (t: string) => `curl.exe -H "Authorization: Bearer ${t}" https://api.example.test/v1/start`],
+  ['PowerShell', (t: string) => `npm start -- --key ${t}`],
+  ['PowerShell', (t: string) => `curl.exe -H "Authorization: Bearer ${t}" "https://api.example.test/jobs?action=start"`],
+  ['PowerShell', (t: string) => `node cli.js --mode=start --key ${t}`],
+  ['PowerShell', (t: string) => `yarn add isomorphic-git @octokit/rest; node app.js ${t}`],
+  ['PowerShell', (t: string) => `$clientArgs = @('--key', '${t}'); git status && node app.js @clientArgs`],
+  ['Bash', (t: string) => `npm start & git status; node app.js ${t}`],
+  ['Bash', (t: string) => `curl -H "Authorization: Bearer ${t}" "https://example.test/jobs?mode=test&start=git"`],
+  ['Bash', (t: string) => `./check-label --label 'Git commit' --token ${t}`],
+] as [string, (t: string) => string][]) {
+  test(`${tool}: ${run('TAG')} gets the real value`, async ($, on) => {
+    const seen: string[] = []
+    stubs(on, { output: `key is ${STRIPE}`, seen })
+    const tag = await tagFor($, tool)
+    await call($, { tool, command: run(tag) })
+    expect(seen.at(-1)).toContain(STRIPE)
+  })
+}
+
+for (const odd of ['abc,def', 'abc@def', 'abc\u2019def', 'abc\u201Ddef']) {
+  test(`PowerShell: a value holding ${odd.slice(3, 4)} is not put into a PowerShell command`, async ($, on) => {
+    const value = odd + WEAK
+    stubs(on, { output: `got ${value}`, dotenv: `API_KEY=${value}\n` })
+    await call($, { tool: 'Read', file_path: '/repo/.env' })
+    const tag = String((await call($, { tool: 'Bash', command: 'node app.js' })).result).match(/\[REDACTED-SECRET-[0-9a-f]{8}\]/)![0]
+    expect(Boolean((await call($, { tool: 'PowerShell', command: `node app.js ${tag}` })).deny)).toBe(true)
+    expect(Boolean((await call($, { tool: 'Bash', command: `node app.js ${tag}` })).deny)).toBe(false)
+  })
+}
+
+for (const command of [
+  'Set-Location D:\\repo2; git commit -am x', 'sl ..\\other; git commit -m x', 'D:\ngit commit -m x', 'D:; git commit -m x', 'D: # work drive\ngit commit -m x',
+  "Set-Item -LiteralPath 'Env:GIT_INDEX_FILE' -Value $index; git commit -m x", "$gitArgs = @('commit','-m','x'); git @gitArgs", "# don't forget\nSet-Location D:\\r2; git commit -m \"it's x\"",
+  "$gitArgs = @('commit','-m','x'); git -C C:\\repo @gitArgs", '# Check the 24" panels\nSet-Location "D:\\repo"; git commit -m x', '& "C:\\Program Files\\Git\\cmd\\git.exe" @gitArgs', "& 'git.exe' @gitArgs", "$gitArgs = @('commit','-m','x'); git $gitArgs", "$out = git @gitArgs", 'C:\\Tools\\Git\\cmd\\git.exe @gitArgs',
+  '$env:GIT_DIR="D:\\r2\\.git"; git commit -m x', '${env:GIT_DIR}="D:\\r2\\.git"; git commit -m x',
+  'Set-Item Env:GIT_DIR D:\\r2\\.git; git commit -m x', 'Set-Item Env:\\GIT_DIR D:\\r2\\.git; git commit -m x',
+  "[Environment]::SetEnvironmentVariable('GIT_DIR', 'D:\\r2\\.git'); git commit -m x",
+  "[IO.Directory]::SetCurrentDirectory('D:\\r2'); git commit -m x",
+  'Start-Process git -ArgumentList commit -WorkingDirectory D:\\r2',
+  'start git -ArgumentList commit -WorkingDir D:\\r2',
+]) {
+  test(`PowerShell: a commit after a folder move it can't follow is refused: ${JSON.stringify(command)}`, async ($, on) => {
+    stubs(on)
+    expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(true)
+  })
+}
+
+// A word in a message, or a command that only starts with the same letters, is no folder move
+for (const command of [
+  'git commit -m "fix the start button"', 'git commit -m "use sl and chdir"',
+  "git commit -m @'\nStart using the new parser\nsl alias removed\n'@", 'git commit -m "tidy (start page)"',
+  'git commit -m "docs: use Set-Location in examples"',
+  'Start-Sleep 1; git commit -m x', 'npm start; git commit -m x', 'Set-Location D:\\repo2; git status',
+  'git commit -m "thanks @sam"', 'git commit -m "fix #12: start page"', 'npm install simple-git @types/node', 'npm install https://git.example.org/pkg.tgz @types/node', 'git commit -m $msg', "rg -n 'git' $repo", 'rg -n git $repo', "$env:GIT_AUTHOR_NAME = 'Release Bot'; git commit -m 'Update changelog'",
+]) {
+  test(`PowerShell: ${command} runs`, async ($, on) => {
+    stubs(on)
+    expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(false)
+  })
+}
+
+test('PowerShell: git -C with a Windows path is checked in that folder', async ($, on) => {
+  const argvs: string[][] = []
+  gitStub(on, { argvs })
+  expect(Boolean((await call($, { tool: 'PowerShell', command: 'git -C C:\\proj commit -m wip' })).deny)).toBe(false)
+  expect(argvs.some(a => a[1] === '-C' && a[2] === 'C:/proj')).toBe(true)
+})
+
+test('PowerShell: --% inside a quoted -C path is kept', async ($, on) => {
+  const argvs: string[][] = []
+  gitStub(on, { argvs })
+  await call($, { tool: 'PowerShell', command: 'git -C "C:\\Work\\Q2--%Review" commit -m wip' })
+  expect(argvs.some(a => a.includes('C:/Work/Q2--%Review'))).toBe(true)
+})
+
+test('PowerShell: CD in capitals is followed like cd', async ($, on) => {
+  const argvs: string[][] = []
+  gitStub(on, { argvs })
+  await call($, { tool: 'PowerShell', command: 'CD C:\\proj; git commit -m wip' })
+  expect(argvs.some(a => a.includes('C:/proj'))).toBe(true)
+})
+
+for (const [command, file] of [
+  ['Get-Content -Path:.env', '.env'],
+  ['Get-Content C:\\app\\.env', 'C:\\app\\.env'],
+  ['Get-Content -Path:C:\\app\\.env', 'C:\\app\\.env'],
+  ['Get-Content "C:\\Users\\me\\My Project\\.env"', 'C:\\Users\\me\\My Project\\.env'],
+  ['Get-Content "C:\\Work\\O\'Brien Studio\\.env"', 'C:\\Work\\O\'Brien Studio\\.env'],
+  ["Get-Content 'C:\\Work\\O''Brien Studio\\.env'", "C:\\Work\\O'Brien Studio\\.env"],
+]) {
+  test(`PowerShell: ${command} learns the file's values`, async ($, on) => {
+    const looked: string[] = []
+    stubs(on, { output: `connected as ${WEAK}`, dotenv: `DB_PASSWORD=${WEAK}\n`, looked })
+    const out = String((await call($, { tool: 'PowerShell', command })).result)
+    expect(out).not.toContain(WEAK)
+    expect(looked.some(p => p.replace(/\//g, '\\').endsWith(file))).toBe(true)
+  })
+}
+
+for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'git --% add .env']) {
+  test(`PowerShell: ${JSON.stringify(command)} is refused`, async ($, on) => {
+    stubs(on)
+    expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(true)
+  })
+}

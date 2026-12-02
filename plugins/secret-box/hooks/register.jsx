@@ -15,7 +15,7 @@
 // the values in .env, and guards commits (./commit-guard.js). Nothing is written but the env file
 // the secret goes to (.env by default) and its .gitignore line.
 
-import { redact } from './redact.ts'
+import { psPlain, redact } from './redact.ts'
 import { keepSecret } from './detect.ts'
 import { commitBlockReason, isAbsolute, isEnvFile, isWindows } from './commit-guard.js'
 
@@ -36,6 +36,13 @@ const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|PWD|CREDENTIAL|AUTH|PRIVATE|DSN|SALT|
 const ASSIGNMENT_HEAD = String.raw`(\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)`
 const ASSIGNMENT = new RegExp(`^${ASSIGNMENT_HEAD}(.*)$`, 'gm')
 const HEAD = new RegExp(`^${ASSIGNMENT_HEAD}`)
+// PowerShell's own ways to move to another folder or repository, read with quoted
+// text taken out. Short aliases and a drive switch (D:) count only as a command.
+const PS_MOVES = /\b(?:set-location|push-location|pop-location|start-process|setenvironmentvariable)\b|currentdirectory|-workingdirectory|(?:^|[;&|{(])[ \t]*(?:(?:sl|chdir|saps|start)(?![\w-])|[a-z]:[ \t]*(?:$|;|#))/im
+// Here-strings, quoted strings (e.g. a commit message) and # comments, set aside as "" and #
+const PS_QUOTED = /@(['"])\r?\n[\s\S]*?\r?\n\1@|"[^"]*"|'[^'\n]*'|(?<![^\s;|&{(])#[^\n]*/g
+// A quoted path to git run with & stays git: & "C:\Program Files\Git\cmd\git.exe" @a
+const psMasked = command => command.replace(PS_QUOTED, (m, _, at) => m[0] === '#' ? '#' : /&[ \t]*$/.test(command.slice(0, at)) && /(?:^["']|[\\/])git(?:\.exe)?["']$/i.test(m) ? 'git' : '""')
 
 export function register(on, options) {
   // request_secret answers with a live placeholder: keep it live
@@ -58,15 +65,28 @@ export function register(on, options) {
   })
 
   // 2. The guard: .env may be read (its secrets come back hidden), never committed
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const why = await commitBlockReason($, String(e.command || ''))
+  //    PowerShell too: read the bash way, with its \ paths as /. A commit after
+  //    a move the bash reading can't follow (Set-Location, $env:GIT_DIR) blocks.
+  on('tool.call', { tool: /^(Bash|PowerShell)$/ }, async ($, e, next) => {
+    const ps = e.tool === 'PowerShell'
+    // PowerShell read plainly (see psPlain); it finds Git as git, CD as cd
+    const command = ps ? psPlain(String(e.command || '')) : String(e.command || '')
+    // git run as a command with splatted arguments (git @a) or an argument array (git $a): the guard can't see what it runs
+    if (ps && /(?:^|[;&|{(=])[ \t]*(?:[^\s"';&|]*[\\/])?git(?:\.exe)?(?![\w+.-])(?:[^;|&\n]*?[ \t]@|[ \t]+\$)\w/im.test(psMasked(command))) {
+      return { deny: "secret-box: the guard can't read git arguments passed as @array, so it can't check for a commit. Write the git arguments out in full." }
+    }
+    // $env:GIT_DIR and the like are checked with quotes kept: 'Env:GIT_INDEX_FILE' is a move too
+    if (ps && /\bcommit\b/.test(command) && (/env:[\\/]?GIT_(?!(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)\b)/i.test(command) || PS_MOVES.test(psMasked(command)))) {
+      return { deny: "secret-box: this command changes folder in a way the guard can't follow, so it can't check this commit. Commit in a separate call, or name the folder with git -C." }
+    }
+    const why = await commitBlockReason($, ps ? command.replace(/\\/g, '/').replace(/\b(?:git(?:\.exe)?|cd|pushd|popd)\b/gi, w => w.toLowerCase()) : command)
     return why ? { deny: `secret-box: ${why} A pushed key can't be taken back.` } : next(e)
   }).catch(() => ({ deny: 'secret-box: the .env guard failed, so this call is blocked to be safe.' }))
 
   // 3. A call that reads a .env file: learn its secret values before it runs,
   //    so the redactor hides them in the output even when they look weak
   //    (a word password). Reading .env is fine; its secrets come back hidden.
-  on('tool.call', { tool: /^(Bash|Read|Grep|Edit|MultiEdit|NotebookEdit)$/ }, async ($, e, next) => {
+  on('tool.call', { tool: /^(Bash|PowerShell|Read|Grep|Edit|MultiEdit|NotebookEdit)$/ }, async ($, e, next) => {
     const files = envFiles(e)
     if (files.length > 0) await learnDotenv($, files)
     return next(e)
@@ -229,8 +249,15 @@ async function registerBox($) {
 // The .env files a tool call reads or names, as written in the call
 function envFiles(e) {
   const direct = [e.file_path, e.notebook_path, e.path].filter(isEnvFile)
-  const named = String(e.command || '').match(/(?:^|[^\w.\/-])((?:[\w.\/-]*\/)?\.env(?:\.[\w.-]+)?)(?![\w.-])/g) || []
-  return [...direct, ...named.map(m => m.replace(/^[^\w.\/-]/, '')).filter(isEnvFile)]
+  const command = String(e.command || '')
+  if (e.tool !== 'PowerShell') {
+    const named = command.match(/(?:^|[^\w.\/-])((?:[\w.\/-]*\/)?\.env(?:\.[\w.-]+)?)(?![\w.-])/g) || []
+    return [...direct, ...named.map(m => m.replace(/^[^\w.\/-]/, '')).filter(isEnvFile)]
+  }
+  // PowerShell writes Windows paths too (config\.env, C:\app\.env, "C:\My Project\.env"); in Bash a \ escapes
+  const quoted = [...command.matchAll(/"([^"\n]*?\.env(?:\.[\w.-]+)?)"|'((?:[^'\n]|'')*?\.env(?:\.[\w.-]+)?)'/g)].map(m => m[1] ?? m[2].replace(/''/g, "'"))
+  const named = command.match(/(?:^|[^\w.\/\\-])((?:[A-Za-z]:)?(?:[\w.\/\\-]*[\/\\])?\.env(?:\.[\w.-]+)?)(?![\w.-])/g) || []
+  return [...direct, ...quoted.filter(isEnvFile), ...named.map(m => m.replace(/^[^\w.\/\\-]/, '')).filter(isEnvFile)]
 }
 
 // Read .env files and hand every secret-named value to the vault, so it is

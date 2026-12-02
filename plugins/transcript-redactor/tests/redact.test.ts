@@ -72,6 +72,21 @@ test('a placeholder becomes the real value inside Bash', async ($, on) => {
   expect(String(seen.at(-1).command)).toContain(KEY)
 })
 
+test('PowerShell gets the real value, but not in a commit', async ($, on) => {
+  const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+  const tag = await placeholderFor($)
+  await call($, { tool: 'PowerShell', command: `Invoke-RestMethod https://api.example.org -Headers @{ 'x-api-key' = '${tag}' }` })
+  expect(String(seen.at(-1).command)).toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `git.exe commit -m "rotate ${tag}"` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `$a = @('commit','-m',"rotate ${tag}"); git -C C:\\repo @a` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `$a = @('commit','-m',"rotate ${tag}"); git -C "C:\\R&D" @a` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `$a = @('commit','-m',"rotate ${tag}"); git -C "C:\\Work;Archive" @a` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+})
+
 for (const tool of ['WebFetch', 'WebSearch', 'Agent']) {
   test(`a placeholder stays a placeholder inside ${tool}`, async ($, on) => {
     const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
