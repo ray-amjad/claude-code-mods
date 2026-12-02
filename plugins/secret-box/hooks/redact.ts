@@ -52,11 +52,27 @@ function guard(text: string, next: Budget): void {
 // is left as written, so a step that needs the key goes in its own call.
 const PUBLISHES =
   /\bgit\b(?:[ \t]+-[cC][ \t]+\S+|[ \t]+--?[\w-]+(?:=\S+)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b/
+// PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
+// option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
+// splatted arguments (gh @a), whose subcommand can't be seen.
+const PS_PUBLISHES =
+  /\bgit(?:\.exe)?\b["']?(?:[ \t]+-c[ \t]+(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|\S+)|[ \t]+--?[\w-]+(?:=(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|\S+))?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:\.exe)?\b["']?[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b|(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w+.-])["']?(?:(?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*?[ \t]@|[ \t]+\$)\w/i
+// A PowerShell command starting a process (Start-Process, or saps and start as
+// a command) keeps placeholders: what it runs may be known only at runtime
+const PS_LAUNCHER = /start-process|(?:^|[;&|{(]|\$[\w:]+[ \t]*=)[ \t]*(?:saps|start)(?![\w-])/im
 
 // A restored value goes into Bash as shell source. One holding any of these
 // (quotes, $, backticks, separators, globs) could run as code there, so it is
 // never put into a command. Most keys are letters, digits and -_.+/=:
 const SHELL_ACTIVE = /[\s$`"'\\;&|<>()*?[\]{}#~]|[\x00-\x1f\x7f]/
+// PowerShell also reads , (an array), @ (splatting, here-strings) and the
+// typographic quotes as quote marks
+const POWERSHELL_ACTIVE = /[,@\u2018-\u201E]/
+const SHELLS = new Set(['Bash', 'PowerShell'])
+// A PowerShell command with its ` line breaks joined and a lone --% (stop
+// parsing) dropped, as the program it starts sees them. For matching only.
+export const psPlain = (command: string): string =>
+  command.replace(/`\r?\n/g, ' ').replace(/(^|\s)--%(?=\s|$)/g, '$1')
 
 // @-mentioned files the engine attaches as media or a page reference, never
 // as text. When one is too large for $.fs.read it holds no text to check.
@@ -110,7 +126,8 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
   //    result, the text the model reads and any attached context are scanned.
   on('tool.call', async ($, e, next) => {
     const command = (e as { command?: unknown }).command
-    const publishes = e.tool === 'Bash' && typeof command === 'string' && PUBLISHES.test(command)
+    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? PUBLISHES.test(command)
+      : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command))))
     const isLocal = cfg.restore && cfg.restoreTools.has(e.tool) && !publishes
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
@@ -129,9 +146,9 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       return out
     }
     const input = isLocal ? (walk({ ...e }, restoreTracked) as typeof e) : e
-    if (e.tool === 'Bash' && [...handed].some((v) => SHELL_ACTIVE.test(v))) {
+    if (SHELLS.has(e.tool) && [...handed].some((v) => SHELL_ACTIVE.test(v) || (e.tool === 'PowerShell' && POWERSHELL_ACTIVE.test(v)))) {
       return {
-        deny: `${host.name}: a secret in this command holds shell characters, so its real value was not put into Bash, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
+        deny: `${host.name}: a secret in this command holds shell characters, so its real value was not put into ${e.tool}, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
       }
     }
     const r = await next(input)

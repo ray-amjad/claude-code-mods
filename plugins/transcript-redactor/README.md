@@ -75,7 +75,7 @@ Set them with `/plugin configure transcript-redactor@claude-code-mods`, or under
 | `hideEmails` | `true` | With `pii` on, also hide emails; turn off to hide only IPs |
 | `redactPrivateIps` | `false` | With `pii` on, also hide private and reserved IPs recognized by the detector |
 | `restoreInToolInputs` | `true` | Turn placeholders back into real values before a tool runs |
-| `restoreTools` | `Bash,Write,Edit,MultiEdit,NotebookEdit` | The tools that may receive a real value. Tools that send data off the machine (`WebFetch`, MCP tools) are left out on purpose |
+| `restoreTools` | `Bash,PowerShell,Write,Edit,MultiEdit,NotebookEdit` | The tools that may receive a real value. Tools that send data off the machine (`WebFetch`, MCP tools) are left out on purpose |
 | `notify` | `true` | A count on the tool row, a toast on a prompt |
 | `minEntropy` | `3.6` | Bits per character for the mixed-case test. Raise it to hide less |
 | `minLength` | `24` | Shortest token the mixed-case test looks at |
@@ -109,7 +109,7 @@ Six hooks, one vault.
 
 - **It hides what Claude reads, not what Claude does.** With a placeholder Claude can still run a command that transforms the key (`base64`, `rev`) or sends it somewhere, and the transformed output isn't recognized. This stops keys landing in the transcript by accident. It is not a sandbox against a model trying to leak one.
 - **A key with no shape and no name is missed.** A plain word password with nothing like `password=` beside it looks like text.
-- **`Bash` restores anywhere in the command.** A placeholder Claude writes into a `curl` to any host is sent as the real key. Take `Bash` out of `restoreTools` if you'd rather it never was.
+- **`Bash` and `PowerShell` restore anywhere in the command.** A placeholder Claude writes into a `curl` to any host is sent as the real key. Take them out of `restoreTools` if you'd rather it never was.
 - **No restore when publishing.** A command that runs `git commit`, `git tag` or `gh issue`, `gh pr`, `gh release` (and the like) gets no real values, so a commit message or an issue body keeps the placeholder. A step that needs the key has to be its own command.
 - **Files Claude writes get the real value.** A placeholder in a note Claude writes with `Write` or `Edit` lands on disk as the key, and in git if that file is committed.
 - **Base64 is checked up to 1 MB,** and PDFs and zip files (docx, xlsx) are treated as media and not decoded.
