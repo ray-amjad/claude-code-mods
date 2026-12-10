@@ -190,7 +190,7 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     })
     // The raw files behind a rewritten CLAUDE.md would carry the key on to
     // the hooks above, so they are left out once any block changed.
-    if (blocks.every((b, i) => b.text === r.blocks[i].text)) return r
+    if (blocks.every((b, i) => b.text === r.blocks[i]?.text)) return r
     return { blocks }
   }).catch(async ($, e, next) => {
     // Keep the blocks, so the model sees that something was held back.

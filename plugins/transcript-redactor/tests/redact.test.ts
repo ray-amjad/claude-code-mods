@@ -35,7 +35,7 @@ async function placeholderFor($: any): Promise<string> {
   return tag[0]
 }
 
-for (const options of [{}, { pii: false }, { pii: true }, { pii: true, hideEmails: false }]) {
+for (const options of [{}, { pii: false }, { pii: true }, { pii: true, hideEmails: false }] as Record<string, boolean>[]) {
   test(`email visibility follows pii ${JSON.stringify(options)} while secrets stay hidden`, { options }, async ($, on) => {
     const address = 'dana.whitfield@northwind-labs.io'
     const publicIp = '8.8.8.8'
