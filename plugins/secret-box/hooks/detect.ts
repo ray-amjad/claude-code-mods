@@ -38,7 +38,7 @@ export type Config = {
 // its real value in these: a tool that hands its input to another model or to
 // the network (Agent, WebFetch, WebSearch, SendMessage, an MCP tool) gets the
 // placeholder as written.
-const DEFAULT_RESTORE_TOOLS = 'Bash,Write,Edit,MultiEdit,NotebookEdit'
+const DEFAULT_RESTORE_TOOLS = 'Bash,PowerShell,Glob,Grep,Read,Write,Edit,MultiEdit,NotebookEdit'
 
 // ---------------------------------------------------------------- the vault
 

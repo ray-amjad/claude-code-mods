@@ -75,7 +75,7 @@ Set them with `/plugin configure transcript-redactor@claude-code-mods`, or under
 | `hideEmails` | `true` | With `pii` on, also hide emails; turn off to hide only IPs |
 | `redactPrivateIps` | `false` | With `pii` on, also hide private and reserved IPs recognized by the detector |
 | `restoreInToolInputs` | `true` | Turn placeholders back into real values before a tool runs |
-| `restoreTools` | `Bash,Write,Edit,MultiEdit,NotebookEdit` | The tools that may receive a real value. Tools that send data off the machine (`WebFetch`, MCP tools) are left out on purpose |
+| `restoreTools` | `Bash,PowerShell,Glob,Grep,Read,Write,Edit,MultiEdit,NotebookEdit` | The tools that may receive a real value. Tools that send data off the machine (`WebFetch`, MCP tools) are left out on purpose |
 | `notify` | `true` | A count on the tool row, a toast on a prompt |
 | `minEntropy` | `3.6` | Bits per character for the mixed-case test. Raise it to hide less |
 | `minLength` | `24` | Shortest token the mixed-case test looks at |
