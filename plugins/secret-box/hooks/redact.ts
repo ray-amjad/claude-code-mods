@@ -29,7 +29,14 @@ const SCAN_CAP = 16_000_000
 // The mod running these hooks. `name` goes on every message the user sees.
 // `liveTools` are its own tools whose answer carries live placeholders, so they
 // are not turned into quoted (LITERAL) ones; the subagent tools always are.
-export type Host = { name: string; liveTools?: readonly string[] }
+// `onUse` hears each tool call that was handed real values: the call as the
+// model wrote it, the placeholders that were swapped (never the values), and
+// whether the call was refused. A line it returns is shown on the tool's row.
+export type Host = {
+  name: string
+  liveTools?: readonly string[]
+  onUse?: (e: { tool: string; tool_use_id?: string; agentId?: string; [k: string]: unknown }, tags: string[], isRefused: boolean) => string | undefined
+}
 
 const SUBAGENT_TOOLS = ['Agent', 'Task']
 
@@ -149,12 +156,16 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
     const handed = new Set<string>()
+    const handedTags = new Set<string>()
     const restoreTracked = (s: string): string =>
       restore(s) === s
         ? s
         : s.replace(SECRET_TAG, (t) => {
             const v = restore(t)
-            if (v !== t) handed.add(v)
+            if (v !== t) {
+              handed.add(v)
+              handedTags.add(t)
+            }
             return v
           })
     const rehideHanded = (text: string): string => {
@@ -169,6 +180,16 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       }
     }
     const r = await next(input)
+    if (host.onUse && handedTags.size > 0) {
+      // A record, not a guard: its failure never changes the call
+      try {
+        const said = host.onUse(e, [...handedTags], r.deny !== undefined)
+        if (said) {
+          $.ui.notice(e.tool_use_id, said)
+          $.ui.toast(said, { timeoutMs: 10000 })
+        }
+      } catch {}
+    }
     if (r.deny !== undefined) {
       // A refusal from beneath may quote the input it refused, real values
       // and all, and the model reads it as the tool's answer.
