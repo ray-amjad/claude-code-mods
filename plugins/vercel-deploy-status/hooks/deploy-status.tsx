@@ -28,7 +28,7 @@ import {
   failureText,
   freshFailures,
   PUSH_SLACK_MS,
-} from './queue.ts'
+} from './queue'
 
 // The Vercel deploy queue of the linked project, drawn as a block in the band
 // above the prompt: a header with the counts, then one line per deploy that is

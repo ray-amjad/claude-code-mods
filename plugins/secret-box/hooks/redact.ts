@@ -11,7 +11,7 @@ import {
   isLiteralTag,
   SECRET_TAG,
   type WalkState,
-} from './detect.ts'
+} from './detect'
 
 // transcript-redactor: keeps secrets (and, if asked, email addresses) out of
 // the session transcript. Everything that decides what a secret is lives in

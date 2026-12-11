@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Board, BoardItem } from '../types'
-import { EMPTY, STARTER, boardPath, cut, isOpenable, openArgv, parseBoard, setupPrompt, slackAppLink } from './board.ts'
+import { EMPTY, STARTER, boardPath, cut, isOpenable, openArgv, parseBoard, setupPrompt, slackAppLink } from './board'
 
 // A side pane for a coordinator ("chief of staff") session. The coordinator
 // agent keeps one JSON file of what needs the person; this draws that file and
