@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { reader } from '../hooks/reader'
 import { biggestOf, biggestResultOf, cells, deferredOf, fmtTokens, groupsOf, itemsOf, shortPath } from '../hooks/budget'
 
 // A breakdown shaped like the one 2.1.341 returned for the demo session
@@ -226,4 +227,31 @@ test('Count exactly pressed while a measurement is being read still counts in fu
   expect(await pane.find({ type: 'Text', text: /Counted with the token-count API/ } as any)).toBeDefined()
   // and a summary queued behind it does not throw the count away
   expect(s.asked.filter((d) => d === 'full').length).toBe(1)
+})
+
+
+// Codex round 2: a request that arrives after the last read finished, while the
+// reader is still clearing up, must start its own read, not join the finished
+// one. Sweep the arrival over every microtask around the end of a read.
+test('a full count asked just as a read finishes still runs', async () => {
+  const tick = async (n: number) => { for (let i = 0; i < n; i++) await Promise.resolve() }
+  for (let k = 0; k < 20; k++) {
+    const calls: string[] = []
+    const refresh = reader(async (d) => { calls.push(d); await tick(2) })
+    void refresh('summary')
+    await tick(k)
+    await refresh('full')
+    expect([k, calls]).toEqual([k, ['summary', 'full']])
+  }
+})
+
+test('the reader folds a burst into two reads, and a full outranks summaries', async () => {
+  const calls: string[] = []
+  const refresh = reader(async (d) => { calls.push(d); await Promise.resolve() })
+  await Promise.all([refresh(), refresh(), refresh(), refresh()])
+  expect(calls).toEqual(['summary', 'summary'])
+  calls.length = 0
+  await Promise.all([refresh(), refresh('full'), refresh()])
+  // the second summary would throw the full count away: dropped
+  expect(calls).toEqual(['summary', 'full'])
 })

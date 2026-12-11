@@ -1,6 +1,7 @@
 // context-budget-bar: one stacked bar above the prompt that shows what the
 // context window is made of, and a pane that lists the biggest items in it.
 
+import { reader } from './reader.js'
 import { GROUPS, biggestOf, biggestResultOf, cells, deferredOf, fmtTokens, groupsOf, itemsOf } from './budget.js'
 
 const PANE = 'context-budget'
@@ -17,37 +18,19 @@ let context = null // the plain fill, the fallback when there is no breakdown
 let counted = false // the breakdown came from the token-count API (`full`), not the local estimate
 /** @type {import('./budget.js').Item | null} */
 let biggestResult = null // the biggest single tool result, estimated from its text
-/** @type {Promise<void> | null} */
-let running = null // the reads in flight, which later calls join
-/** @type {'summary' | 'full' | null} */
-let wanted = null // the next read to make; `full` outranks `summary`
 
 function number(value, fallback) {
   const n = parseFloat(value ?? '')
   return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
-// Read the breakdown again. `summary` is Claude Code's local estimate and sends
-// nothing; `full` counts with the token-count API, as /context does. Calls that
-// overlap fold into one more read, so a burst of measurements costs two at most.
-// A `full` asked while a read runs is never lost to a `summary`: it outranks
-// it, and the caller's promise settles once the full count is in.
+// Read the breakdown again (reader.js says when): `summary` is Claude Code's
+// local estimate and sends nothing; `full` counts with the token-count API, as
+// /context does. One reader per session, made at session.start.
+/** @type {(detail?: 'summary' | 'full') => Promise<void>} */
+let read = async () => {}
 function refresh($, detail = 'summary') {
-  if (wanted !== 'full') wanted = detail === 'full' ? 'full' : 'summary'
-  running ??= drain($).finally(() => { running = null })
-  return running
-}
-
-async function drain($) {
-  let didFull = false
-  while (wanted) {
-    const detail = wanted
-    wanted = null
-    // A measurement queued behind a full count would only throw the count away
-    if (detail === 'summary' && didFull) continue
-    await readOnce($, detail)
-    didFull ||= detail === 'full'
-  }
+  return read(detail)
 }
 
 async function readOnce($, detail) {
@@ -144,6 +127,7 @@ export function register(on) {
     if (headless) return next(e)
     cfg.warnPct = number(await $.env.get('CONTEXT_BUDGET_WARN_PCT'), DEFAULT_WARN_PCT)
     cfg.barMax = Math.round(number(await $.env.get('CONTEXT_BUDGET_BAR_MAX'), DEFAULT_BAR_MAX))
+    read = reader((detail) => readOnce($, detail))
     await $.command.register({ name: 'context-budget', description: 'Show what the context window is made of, biggest items first' })
     await refresh($)
     return next(e)
