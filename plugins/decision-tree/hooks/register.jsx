@@ -20,24 +20,35 @@ let previewMax = 4
 
 // The side question each option's preview asks the main conversation
 export function previewPrompt(option) {
-  return 'Side question. Do not use tools, and do not answer the question you asked me. ' +
+  return 'Side question. You have no tools: answer straight away without thinking it over, and do not ' +
+    'answer the question you asked me. ' +
     'If we pick "' + option.label + '"' + (option.detail ? ' (' + option.detail + ')' : '') +
-    ', what breaks first, or what is the main risk? Answer in at most 2 short lines of plain text, ' +
-    'no preamble, no list markers, no em or en dashes.'
+    ', what breaks first, or what is the main risk? Answer in one or two short sentences, 30 words ' +
+    'at most, plain text, no preamble, no list markers, no em or en dashes.'
 }
 
-// One preview per option, in parallel. Each is { status: 'ready', text, usage } or
+// One preview per option, in parallel. The cap leaves room for thinking, which spends from it
+// when the session thinks; clip keeps the text short. Each is { status: 'ready', text, usage } or
 // { status: 'failed', reason }: a refused `from` (it rejects) or a reply without text.
 export async function previewRisks($, options) {
   return Promise.all(options.map(async option => {
     try {
-      const r = await $.model.complete({ from: {}, prompt: previewPrompt(option), maxTokens: 160, timeoutMs: 60000 })
+      const r = await $.model.complete({ from: {}, prompt: previewPrompt(option), maxTokens: 1024, timeoutMs: 60000 })
       if (!r.isAnswered || !r.text.trim()) return { status: 'failed', reason: r.isAnswered ? 'empty-reply' : r.reason }
-      return { status: 'ready', text: r.text.trim().split('\n').filter(l => l.trim()).slice(0, 2).join('\n'), usage: r.usage }
+      return { status: 'ready', text: clip(r.text), usage: r.usage }
     } catch (err) {
       return { status: 'failed', reason: String(err && err.message || err) }
     }
   }))
+}
+
+// A preview is two short lines in the pane: one paragraph, cut at a sentence end near 200 characters
+export function clip(text, max = 200) {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (flat.length <= max) return flat
+  const cut = flat.slice(0, max)
+  const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('; '))
+  return end > max / 2 ? cut.slice(0, end + 1) : cut.replace(/\s+\S*$/, '') + '...'
 }
 
 // A short note of what a call cost: "18.4k in, 97% cached · 52 out"
@@ -132,7 +143,10 @@ async function runPreviews($, node) {
   const results = await previewRisks($, todo.map(i => options[i]))
   node.previewing = false
   if (root !== node) return
-  todo.forEach((i, n) => { node.previews[i] = results[n] })
+  todo.forEach((i, n) => {
+    node.previews[i] = results[n]
+    if (results[n].status === 'failed') $.ui.log('decision-tree: preview of ' + options[i].label + ' failed: ' + results[n].reason)
+  })
   // Every one refused or failed (an older Claude Code, a compaction): drop them, as before
   if (results.every(r => r.status === 'failed')) {
     node.previews = undefined
@@ -321,7 +335,7 @@ async function openPane($, asked) {
 }
 
 // One option's preview line in the pane: waiting, the risk with its cost, or nothing
-function previewOf(p, i) {
+function previewOf({ Box, Text }, p, i) {
   if (!p || p.status === 'failed') return null
   if (p.status === 'running') return <Text key={'w' + i} dimColor>{'⚠ asking what breaks first...'}</Text>
   return (
@@ -505,6 +519,8 @@ export function register(on, options) {
             {data.context ? <Text dimColor>{data.context}</Text> : null}
           </Box>
         ) : <Text dimColor>No further decision on this branch.</Text>}
+        {spent.length ? <Text color="yellow" dimColor>{'⚠ previews: ' + spent.length + ' side questions on the cached conversation · ' + tokenNote(sumUsage(spent.map(p => p.usage)))}</Text> : null}
+        {node.previewing && !spent.length ? <Text dimColor>{'⚠ previewing each option on the cached conversation...'}</Text> : null}
         {data.options.map((o, i) => {
           const isPick = o.label === pick && !o.mine
           const child = node.children[i]
@@ -518,7 +534,7 @@ export function register(on, options) {
                 {o.leadsTo ? <Text color="blue">{'→ ' + o.leadsTo}</Text> : null}
                 {(o.pros || []).map((p, j) => <Text key={'p' + j} color="green">{'+ ' + p}</Text>)}
                 {(o.cons || []).map((c, j) => <Text key={'c' + j} color="red">{'- ' + c}</Text>)}
-                {previewOf(previews && previews[i], i)}
+                {previewOf({ Box, Text }, previews && previews[i], i)}
                 <Button key={'x' + i} label={child ? (child.status === 'exploring' ? 'Exploring...' : 'Open branch ▸') : 'Explore ▸'}
                   onPress={() => startExplore($, i)} />
               </Box>
@@ -535,7 +551,6 @@ export function register(on, options) {
             </Box>
           </Box>
         ) : null}
-        {spent.length ? <Text dimColor>{'⚠ previews: ' + spent.length + ' side questions on the cached conversation · ' + tokenNote(sumUsage(spent.map(p => p.usage)))}</Text> : null}
         {pick ? <Text>{' '}</Text> : null}
         {pick ? <Text color="green">{'★ ' + pick + ': ' + data.recommendation.why}</Text> : null}
         {nav}

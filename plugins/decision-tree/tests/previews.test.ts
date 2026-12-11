@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { previewPrompt, previewRisks, sumUsage, tokenNote } from '../hooks/register.jsx'
+import { clip, previewPrompt, previewRisks, sumUsage, tokenNote } from '../hooks/register.jsx'
 
 const USAGE = { input_tokens: 40, output_tokens: 52, cache_read_input_tokens: 18000, cache_creation_input_tokens: 360 }
 
@@ -27,7 +27,7 @@ test('a preview is a side question on the main conversation, one per option, in 
   expect(asked[0].model).toBeUndefined()
   expect(asked[0].tools).toBeUndefined()
   expect(asked[1].prompt).toContain('"SQLite" (one file, WAL mode)')
-  expect(out[0]).toEqual({ status: 'ready', text: 'Two writers at once corrupt the file.\nNo queries.', usage: USAGE })
+  expect(out[0]).toEqual({ status: 'ready', text: 'Two writers at once corrupt the file. No queries. Third line dropped', usage: USAGE })
 })
 
 test('a refused or unanswered preview fails quietly instead of throwing', async () => {
@@ -41,6 +41,14 @@ test('a refused or unanswered preview fails quietly instead of throwing', async 
 
   expect(out.map(r => r.status)).toEqual(['failed', 'failed'])
   expect(out[1]).toEqual({ status: 'failed', reason: 'api-error' })
+})
+
+test('clip keeps a preview to one short paragraph', async () => {
+  const long = 'The file lives on one disk. '.repeat(12)
+  expect(clip(long).length).toBeLessThanOrEqual(200)
+  expect(clip(long).endsWith('disk.')).toBe(true)
+  expect(clip('a\n\n b')).toBe('a b')
+  expect(clip('x'.repeat(150) + ' ' + 'y'.repeat(100))).toBe('x'.repeat(150) + '...')
 })
 
 test('tokenNote and sumUsage', async () => {
