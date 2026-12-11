@@ -1,0 +1,4 @@
+{
+  "description": "The context-budget-bar hooks module",
+  "modules": ["./register.js"]
+}
