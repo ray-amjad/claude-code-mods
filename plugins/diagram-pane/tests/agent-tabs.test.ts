@@ -166,3 +166,74 @@ test('an agent that ends while its map is being drawn is asked once more', async
   const got = String(((await $.tool.call({ tool: 'mcp__diagram-pane__diagram_get' } as never)) as { result?: unknown }).result)
   expect(got).toContain('after 5 tool calls')
 })
+
+const end = ($: any, agentId?: string) =>
+  $.turn.complete({ turnId: 't', answer: 'done', durationMs: 1, isAborted: false, reason: 'answer', ...(agentId ? { agentId } : {}) } as never)
+const get = async ($: any) => String(((await $.tool.call({ tool: 'mcp__diagram-pane__diagram_get' } as never)) as { result?: unknown }).result)
+
+test('after /clear, a subagent map made before the main turn ends is kept', async ($, on) => {
+  let sid = 'A'
+  const asks: Ask[] = []
+  mock.store(on)
+  mock.env(on, { DIAGRAM_PANE_SYNC: '1' })
+  mock.clock(on)
+  on('session.id', () => ({ value: sid }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'go', toolUses: [] }] }))
+  on('ui.panes', () => ({ value: [{ id: 'diagrams', title: 'Diagrams', isPlaced: true }] }))
+  on('ui.log', () => ({ value: undefined }))
+  on('agent.list', () => ({ value: AGENTS }) as never)
+  on('model.complete', (_$: any, e: Ask) => (asks.push(e), { value: answered(e) }) as never)
+  on('tool.call', { tool: 'Read' }, () => ({ result: 'file text' }) as never)
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }) as never)
+  // A main turn in session A, then /clear: session B
+  await end($)
+  sid = 'B'
+  // B's first turn runs a subagent that finishes before the main turn does
+  for (let i = 0; i < 4; i++) await read($, 'a1')
+  await end($, 'a1')
+  expect(asks.length).toBeGreaterThan(0)
+  await end($)
+  expect(await get($)).toContain('## agent a1: "Review auth module"')
+})
+
+test('the end draws again even when no tool call came after the last map', async ($, on) => {
+  // The map at call 4 read the request before call 4's result came back
+  const asks = world(on, answered)
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }) as never)
+  for (let i = 0; i < 4; i++) await read($, 'a1')
+  expect(asks.length).toBe(1)
+  await end($, 'a1')
+  expect(asks.length).toBe(2)
+  // A second end with no new work is not asked again
+  await end($, 'a1')
+  expect(asks.length).toBe(2)
+})
+
+test('an agent that ends while a refused ask is out still gets its end draw', async ($, on) => {
+  let release = () => {}
+  const held = new Promise<void>(r => (release = r))
+  let started = () => {}
+  const asking = new Promise<void>(r => (started = r))
+  let n = 0
+  const asks = world(on, async ask => {
+    if (!n++) {
+      started()
+      await held
+      throw new Error('model.complete: nothing to read yet')
+    }
+    return answered(ask)
+  })
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }) as never)
+  for (let i = 0; i < 3; i++) await read($, 'a1')
+  const first = read($, 'a1')
+  await asking
+  const done = end($, 'a1')
+  // Let the end hook find the ask out (and queue its draw) before the refusal lands
+  await new Promise(r => setTimeout(r, 50))
+  release()
+  await first
+  await done
+  expect(asks.length).toBe(2)
+  const ui = await mount($)
+  expect(await ui.find({ key: 'tab:a1' })).toBeDefined()
+})

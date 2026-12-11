@@ -65,7 +65,7 @@ const sessionState = () => ({
   loaded: false,     // the saved map has been read
   caughtUp: false,   // the one early map draw for a session with work but no map was tried
   note: NOTE,
-  agents: new Map(), // subagent id -> its tab: { id, description, type, status, startTime, map, calls, drawnAt, draws, fails, busy, endPending, note, refused }
+  agents: new Map(), // subagent id -> its tab: { id, description, type, status, startTime, map, calls, drawnAt, draws, fails, busy, endPending, endAt, note, refused }
   tab: 'main',       // the tab the pane shows: 'main' or a subagent id
 })
 
@@ -127,6 +127,9 @@ export function register(on, options) {
     if ((headless && !asked) || e.isAborted) return result
     // A subagent's turn ended: it draws its map once more, with the work done
     if (e.agentId) {
+      // A /clear since the last main turn: start the new session first, so the
+      // main turn's sync does not drop this agent's map as the old session's
+      if (startSession(await $.session.id())) await redraw($)
       const work = agentTurnDone($, e.agentId)
       if (await $.env.get('DIAGRAM_PANE_SYNC')) await work
       return result
@@ -152,6 +155,7 @@ export function register(on, options) {
     const asked = (await $.env.get('DIAGRAM_PANE_SYNC')) || (await $.env.get('DIAGRAM_PANE_DUMP'))
     if (headless && !asked) return result
     S.agentEvery = Number(await $.env.get('DIAGRAM_PANE_AGENT_EVERY')) || agentEvery
+    if (startSession(await $.session.id())) await redraw($)
     const work = agentToolCall($, e.agentId)
     if (await $.env.get('DIAGRAM_PANE_SYNC')) await work
     return result
@@ -472,7 +476,9 @@ async function agentToolCall($, id) {
   return drawAgentMap($, id, false)
 }
 
-// The agent ended its turn: one last map, if it did anything since the last one
+// The agent ended its turn: one last map. A map drawn during the turn read the
+// request before its last tool result, so only an end draw at the same call count
+// (a second end with no new work) is skipped.
 async function agentTurnDone($, id) {
   const rec = (await listAgents($)).get(id)
   if (!rec || rec.refused) return
@@ -481,15 +487,15 @@ async function agentTurnDone($, id) {
     rec.endPending = true
     return
   }
-  if (rec.map && rec.calls === rec.drawnAt) return redraw($)
-  return drawAgentMap($, id, true)
+  if (rec.map && rec.endAt === rec.calls) return redraw($)
+  return drawAgentMap($, id, true, true)
 }
 
 // Ask agent `id` itself, on the cached prefix of its own conversation, for its map.
 // `from` runs no tools and takes no schema, so the reply is parsed as text. A refusal
 // (an agent silent since a compaction, past the last 16, an engine without `from`)
 // leaves that agent with no tab, and the pane as it was.
-export async function drawAgentMap($, id, always) {
+export async function drawAgentMap($, id, always, end = false) {
   const rec = S.agents.get(id)
   if (!rec || rec.busy) return
   if (!always && rec.draws >= AGENT_DRAWS_CAP) return
@@ -499,46 +505,55 @@ export async function drawAgentMap($, id, always) {
   const at = rec.calls
   await redraw($)
   try {
-    let r
-    try {
-      // No maxTokens: the agent's own cap, since its thinking spends from it too.
-      // Low effort keeps that thinking short.
-      r = await $.model.complete({ from: { agentId: id }, prompt: AGENT_PROMPT(rec.map), effort: 'low', timeoutMs: 90000 })
-    } catch (err) {
-      // Refused: nothing of the agent's to read yet, or no longer (a compaction, past
-      // the last 16), or an engine with no `from`
-      r = { isAnswered: false, reason: err?.message || String(err) }
-    }
-    if (gen !== S.gen) return
-    rec.draws += 1
-    rec.drawnAt = at
-    if (!r.isAnswered) {
-      // Refused, or an empty reply: tried again at the next check, and given up
-      // after AGENT_FAILS_CAP in a row. Quiet either way: no tab until there is a
-      // map, and a map drawn before stays.
-      rec.fails += 1
-      if (rec.fails >= AGENT_FAILS_CAP) rec.refused = String(r.reason)
-      rec.note = `the agent gave no map (${short(String(r.reason), 90)})` + (rec.map ? '; the last one stays' : '')
-      return
-    }
-    rec.fails = 0
-    const map = parseMap(r.text || '')
-    if (!map) {
-      rec.note = 'agent reply was not a graph: ' + short(String(r.text).replace(/\s+/g, ' '), 120)
-      return
-    }
-    const graph = uniqueIds(rec.map ? carrySubs(rec.map.graph, map.graph, { sameLabel: true }) : map.graph)
-    rec.map = { title: map.title, graph, calls: at }
-    rec.refused = null
-    rec.note = `drawn by the agent itself after ${at} tool call${at === 1 ? '' : 's'}`
+    await askAgent($, rec, gen, at, end)
   } finally {
     rec.busy = false
     await redraw($)
   }
+  // The agent ended while this ask was out: draw its end map now, whatever this
+  // ask came to (answered, refused, empty or not a graph)
   if (rec.endPending && gen === S.gen) {
     rec.endPending = false
-    if (!rec.refused && rec.calls !== rec.drawnAt) await drawAgentMap($, id, true)
+    if (!rec.refused && rec.endAt !== rec.calls) await drawAgentMap($, id, true, true)
   }
+}
+
+// One ask of drawAgentMap: the reply lands on `rec`, or its note says why not
+async function askAgent($, rec, gen, at, end) {
+  const id = rec.id
+  let r
+  try {
+    // No maxTokens: the agent's own cap, since its thinking spends from it too.
+    // Low effort keeps that thinking short.
+    r = await $.model.complete({ from: { agentId: id }, prompt: AGENT_PROMPT(rec.map), effort: 'low', timeoutMs: 90000 })
+  } catch (err) {
+    // Refused: nothing of the agent's to read yet, or no longer (a compaction, past
+    // the last 16), or an engine with no `from`
+    r = { isAnswered: false, reason: err?.message || String(err) }
+  }
+  if (gen !== S.gen) return
+  rec.draws += 1
+  rec.drawnAt = at
+  if (!r.isAnswered) {
+    // Refused, or an empty reply: tried again at the next check, and given up
+    // after AGENT_FAILS_CAP in a row. Quiet either way: no tab until there is a
+    // map, and a map drawn before stays.
+    rec.fails += 1
+    if (rec.fails >= AGENT_FAILS_CAP) rec.refused = String(r.reason)
+    rec.note = `the agent gave no map (${short(String(r.reason), 90)})` + (rec.map ? '; the last one stays' : '')
+    return
+  }
+  rec.fails = 0
+  const map = parseMap(r.text || '')
+  if (!map) {
+    rec.note = 'agent reply was not a graph: ' + short(String(r.text).replace(/\s+/g, ' '), 120)
+    return
+  }
+  const graph = uniqueIds(rec.map ? carrySubs(rec.map.graph, map.graph, { sameLabel: true }) : map.graph)
+  rec.map = { title: map.title, graph, calls: at }
+  if (end) rec.endAt = at
+  rec.refused = null
+  rec.note = `drawn by the agent itself after ${at} tool call${at === 1 ? '' : 's'}`
 }
 
 // The pane's tabs: main, then each subagent that has a map, oldest first. One tab alone (main) is not shown: the pane is today's single map.
