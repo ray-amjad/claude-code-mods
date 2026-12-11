@@ -11,7 +11,7 @@ import {
   isLiteralTag,
   SECRET_TAG,
   type WalkState,
-} from './detect.ts'
+} from './detect'
 
 // transcript-redactor: keeps secrets (and, if asked, email addresses) out of
 // the session transcript. Everything that decides what a secret is lives in
@@ -50,13 +50,46 @@ function guard(text: string, next: Budget): void {
 // Its placeholders stay placeholders: a commit message or an issue body that
 // quotes one must not carry the real key off the machine. The whole command
 // is left as written, so a step that needs the key goes in its own call.
-const PUBLISHES =
-  /\bgit\b(?:[ \t]+-[cC][ \t]+\S+|[ \t]+--?[\w-]+(?:=\S+)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b/
+// git's options that take a separate value (-C dir, --work-tree dir) are skipped
+// with it, as are gh's flags before its subcommand (gh -R owner/repo pr create).
+// A value runs bare characters and quoted parts together (user.name="Jane Doe");
+// a quote left open counts as a bare character. Each value is matched once,
+// as (?>...) would, and a flag that takes a value is never read as one that
+// doesn't, so a long run of flags can't make the match backtrack for ever.
+const BASH_VALUE = String.raw`(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*'|["'\\])+`
+const withValues = (source: string, value: string, flags?: string): RegExp => {
+  let n = 0
+  return new RegExp(source.replace(/VALUE/g, () => `(?=(${value}))\\${++n}`), flags)
+}
+const PUBLISHES = withValues(
+  String.raw`\bgit\b(?:[ \t]+(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:[cC]|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b`,
+  BASH_VALUE,
+)
+// PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
+// option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
+// splatted arguments (gh @a), whose subcommand can't be seen.
+const PS_VALUE = String.raw`(?:[^\s"']|"(?:[^"]|"")*"|'(?:[^']|'')*'|["'])+`
+const PS_PUBLISHES = withValues(
+  String.raw`\bgit(?:\.exe)?\b["']?(?:[ \t]+(?:-c|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:c|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:\.exe)?\b["']?(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b|(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w+.-])["']?(?:(?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*?[ \t]@|[ \t]+\$)\w`,
+  PS_VALUE,
+  'i',
+)
+// A PowerShell command starting a process (Start-Process, or saps and start as
+// a command) keeps placeholders: what it runs may be known only at runtime
+const PS_LAUNCHER = /start-process|(?:^|[;&|{(]|\$[\w:]+[ \t]*=)[ \t]*(?:saps|start)(?![\w-])/im
 
 // A restored value goes into Bash as shell source. One holding any of these
 // (quotes, $, backticks, separators, globs) could run as code there, so it is
 // never put into a command. Most keys are letters, digits and -_.+/=:
 const SHELL_ACTIVE = /[\s$`"'\\;&|<>()*?[\]{}#~]|[\x00-\x1f\x7f]/
+// PowerShell also reads , (an array), @ (splatting, here-strings) and the
+// typographic quotes as quote marks
+const POWERSHELL_ACTIVE = /[,@\u2018-\u201E]/
+const SHELLS = new Set(['Bash', 'PowerShell'])
+// A PowerShell command with its ` line breaks joined and a lone --% (stop
+// parsing) dropped, as the program it starts sees them. For matching only.
+export const psPlain = (command: string): string =>
+  command.replace(/`\r?\n/g, ' ').replace(/(^|\s)--%(?=\s|$)/g, '$1')
 
 // @-mentioned files the engine attaches as media or a page reference, never
 // as text. When one is too large for $.fs.read it holds no text to check.
@@ -110,7 +143,8 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
   //    result, the text the model reads and any attached context are scanned.
   on('tool.call', async ($, e, next) => {
     const command = (e as { command?: unknown }).command
-    const publishes = e.tool === 'Bash' && typeof command === 'string' && PUBLISHES.test(command)
+    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? PUBLISHES.test(command)
+      : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command))))
     const isLocal = cfg.restore && cfg.restoreTools.has(e.tool) && !publishes
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
@@ -129,9 +163,9 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       return out
     }
     const input = isLocal ? (walk({ ...e }, restoreTracked) as typeof e) : e
-    if (e.tool === 'Bash' && [...handed].some((v) => SHELL_ACTIVE.test(v))) {
+    if (SHELLS.has(e.tool) && [...handed].some((v) => SHELL_ACTIVE.test(v) || (e.tool === 'PowerShell' && POWERSHELL_ACTIVE.test(v)))) {
       return {
-        deny: `${host.name}: a secret in this command holds shell characters, so its real value was not put into Bash, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
+        deny: `${host.name}: a secret in this command holds shell characters, so its real value was not put into ${e.tool}, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
       }
     }
     const r = await next(input)
@@ -190,7 +224,7 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     })
     // The raw files behind a rewritten CLAUDE.md would carry the key on to
     // the hooks above, so they are left out once any block changed.
-    if (blocks.every((b, i) => b.text === r.blocks[i].text)) return r
+    if (blocks.every((b, i) => b.text === r.blocks[i]?.text)) return r
     return { blocks }
   }).catch(async ($, e, next) => {
     // Keep the blocks, so the model sees that something was held back.

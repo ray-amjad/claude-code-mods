@@ -35,7 +35,7 @@ async function placeholderFor($: any): Promise<string> {
   return tag[0]
 }
 
-for (const options of [{}, { pii: false }, { pii: true }, { pii: true, hideEmails: false }]) {
+for (const options of [{}, { pii: false }, { pii: true }, { pii: true, hideEmails: false }] as Record<string, boolean>[]) {
   test(`email visibility follows pii ${JSON.stringify(options)} while secrets stay hidden`, { options }, async ($, on) => {
     const address = 'dana.whitfield@northwind-labs.io'
     const publicIp = '8.8.8.8'
@@ -65,12 +65,97 @@ test('a key in Bash output comes back as a placeholder', async ($, on) => {
   expect(String(r.result)).toMatch(TAG)
 })
 
-test('a placeholder becomes the real value inside Bash', async ($, on) => {
+const localInputs: Record<string, (tag: string) => Record<string, unknown>> = {
+  Bash: (tag) => ({ command: `curl -H "x-api-key: ${tag}" https://api.example.org` }),
+  PowerShell: (tag) => ({ command: `Invoke-RestMethod -Headers @{ 'x-api-key' = '${tag}' } https://api.example.org` }),
+  Glob: (tag) => ({ pattern: `**/${tag}*` }),
+  Grep: (tag) => ({ pattern: tag }),
+  Read: (tag) => ({ file_path: `/tmp/${tag}.txt` }),
+  Write: (tag) => ({ file_path: '/tmp/x', content: `KEY=${tag}` }),
+  Edit: (tag) => ({ file_path: '/tmp/x', old_string: 'KEY=', new_string: `KEY=${tag}` }),
+  MultiEdit: (tag) => ({ file_path: '/tmp/x', edits: [{ old_string: 'KEY=', new_string: `KEY=${tag}` }] }),
+  NotebookEdit: (tag) => ({ notebook_path: '/tmp/x.ipynb', new_source: `KEY = '${tag}'` }),
+}
+
+for (const [tool, input] of Object.entries(localInputs)) {
+  test(`a placeholder becomes the real value inside ${tool}`, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+    const tag = await placeholderFor($)
+    await call($, { tool, ...input(tag) })
+    expect(JSON.stringify(seen.at(-1))).toContain(KEY)
+    expect(JSON.stringify(seen.at(-1))).not.toContain(tag)
+  })
+}
+
+test('PowerShell gets the real value, but not in a commit', async ($, on) => {
   const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
   const tag = await placeholderFor($)
-  await call($, { tool: 'Bash', command: `curl -H "x-api-key: ${tag}" https://api.example.org` })
+  await call($, { tool: 'PowerShell', command: `Invoke-RestMethod https://api.example.org -Headers @{ 'x-api-key' = '${tag}' }` })
   expect(String(seen.at(-1).command)).toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `git.exe commit -m "rotate ${tag}"` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `$a = @('commit','-m',"rotate ${tag}"); git -C C:\\repo @a` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `$a = @('commit','-m',"rotate ${tag}"); git -C "C:\\R&D" @a` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
+  await call($, { tool: 'PowerShell', command: `$a = @('commit','-m',"rotate ${tag}"); git -C "C:\\Work;Archive" @a` })
+  expect(String(seen.at(-1).command)).not.toContain(KEY)
 })
+
+// git's options that take a separate value (--work-tree C:/repo) still lead to the commit
+for (const [tool, command] of [
+  ['PowerShell', (t: string) => `git --work-tree C:/repo commit -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git --git-dir C:/repo/.git commit -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git.exe --git-dir "C:\\My Repo\\.git" --work-tree 'C:\\My Repo' tag -a v1 -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git --namespace ns notes add -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git --work-tree /x commit -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git --git-dir /x/.git --work-tree /x commit -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git --no-pager --git-dir=/x/.git --work-tree /x tag -a v1 -m "rotate ${t}"`],
+  // a -c value with a quoted part (user.name="Jane Doe"), and gh's flags before its subcommand
+  ['PowerShell', (t: string) => `git -c user.name="Jane Doe" commit -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git -c user.name='O''Brien Jr' -c core.editor="code --wait" tag -a v1 -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `gh -R me/repo pr create --body "${t}"`],
+  ['PowerShell', (t: string) => `gh.exe --repo me/repo issue comment 5 --body "${t}"`],
+  ['PowerShell', (t: string) => `gh -R=me/repo pr create --body "${t}"`],
+  ['Bash', (t: string) => `git -c user.name="Jane Doe" commit -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git -c user.name='Jane Doe' -C /x tag -a v1 -m "rotate ${t}"`],
+  ['Bash', (t: string) => `gh -R me/repo pr create --body "${t}"`],
+  ['Bash', (t: string) => `gh --repo me/repo issue comment 5 --body "${t}"`],
+  ['Bash', (t: string) => `gh -R=me/repo pr create --body "${t}"`],
+] as [string, (t: string) => string][]) {
+  test(`${tool}: ${command('TAG')} keeps the placeholder`, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+    const tag = await placeholderFor($)
+    await call($, { tool, command: command(tag) })
+    expect(String(seen.at(-1).command)).toContain(tag)
+    expect(String(seen.at(-1).command)).not.toContain(KEY)
+  })
+}
+
+// ...but a git command that publishes nothing still gets the real value
+for (const [tool, command] of [
+  ['PowerShell', (t: string) => `git --no-pager log; node app.js ${t}`],
+  ['PowerShell', (t: string) => `git status; node app.js ${t}`],
+  ['PowerShell', (t: string) => `git --work-tree C:/repo status; node app.js ${t}`],
+  ['Bash', (t: string) => `git --no-pager log && node app.js ${t}`],
+  ['Bash', (t: string) => `git status && node app.js ${t}`],
+  ['Bash', (t: string) => `git --git-dir /x/.git log && node app.js ${t}`],
+  ['PowerShell', (t: string) => `git -c core.pager=less log; node app.js ${t}`],
+  ['PowerShell', (t: string) => `git -c user.name="Jane Doe" status; node app.js ${t}`],
+  ['PowerShell', (t: string) => `gh auth status; node app.js ${t}`],
+  ['PowerShell', (t: string) => `gh -R me/repo run list; node app.js ${t}`],
+  ['Bash', (t: string) => `git -c core.pager=less log && node app.js ${t}`],
+  ['Bash', (t: string) => `git -c user.name="Jane Doe" status && node app.js ${t}`],
+  ['Bash', (t: string) => `gh auth status && node app.js ${t}`],
+  ['Bash', (t: string) => `gh -R me/repo run list && node app.js ${t}`],
+] as [string, (t: string) => string][]) {
+  test(`${tool}: ${command('TAG')} gets the real value`, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+    const tag = await placeholderFor($)
+    await call($, { tool, command: command(tag) })
+    expect(String(seen.at(-1).command)).toContain(KEY)
+  })
+}
 
 for (const tool of ['WebFetch', 'WebSearch', 'Agent']) {
   test(`a placeholder stays a placeholder inside ${tool}`, async ($, on) => {
