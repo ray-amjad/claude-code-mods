@@ -29,9 +29,10 @@ const SCAN_CAP = 16_000_000
 // The mod running these hooks. `name` goes on every message the user sees.
 // `liveTools` are its own tools whose answer carries live placeholders, so they
 // are not turned into quoted (LITERAL) ones; the subagent tools always are.
-// `onUse` hears each tool call that was handed real values: the call as the
-// model wrote it, the placeholders that were swapped (never the values), and
-// whether the call was refused. A line it returns is shown on the tool's row.
+// `onUse` hears each tool call once it has run or been refused: the call as the
+// model wrote it, the placeholders that were swapped for real values in it
+// (never the values; often none), and whether it was refused. A line it
+// returns is shown on the tool's row.
 export type Host = {
   name: string
   liveTools?: readonly string[]
@@ -180,7 +181,7 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       }
     }
     const r = await next(input)
-    if (host.onUse && handedTags.size > 0) {
+    if (host.onUse) {
       // A record, not a guard: its failure never changes the call
       try {
         const said = host.onUse(e, [...handedTags], r.deny !== undefined)
