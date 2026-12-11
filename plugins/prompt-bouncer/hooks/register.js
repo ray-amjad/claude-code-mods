@@ -6,6 +6,10 @@
 //   project : a Haiku gate that reads the project's own docs and asks
 //             "is this specific, and does it use this project's words?"
 //
+// In both, a vague prompt mid-conversation ("fix it") is first put to the conversation
+// itself: one side question on its cached prefix asks what "it" means. Clear, it passes
+// and says what it was taken to mean; ambiguous, it is bounced with rewrites to pick.
+//
 // Escape hatch: run /force <prompt> (or start a claude -p prompt with !). Slash commands always pass.
 
 // Words that point at something without naming it
@@ -15,6 +19,9 @@ const BARE_PRONOUN = /\b(it|that|this|them|those)\b/i
 // Something concrete: a file, a path, code, a name in quotes, CamelCase, snake_case,
 // or a Capitalized Name past the first word ("the Billing Panel")
 const ANCHOR = /[\w-]+\.[a-z]{1,5}\b|\/[\w.-]+|`[^`]+`|"[^"]+"|\b[A-Z][a-z]+[A-Z]\w*|\b\w+_\w+\b|\s[A-Z][a-z]{2,}/
+
+// Short replies that answer Claude's last question: never worth a check
+const CONFIRM = /^(y|yes|yep|yeah|no|nope|ok|okay|sure|go|go ahead|go for it|do it|do that|please do( it)?|sounds good|continue|carry on|that one|both|neither)[\s.!]*$/i
 
 const MODES = ['quick', 'project', 'off']
 
@@ -57,15 +64,35 @@ export function register(on, options) {
     // Was there a conversation before this prompt? Then "it" can point back at something
     const isFirst = (await $.session.messages()).length === 0
 
-    const verdict = m === 'project'
-      ? await projectGate($, text, isFirst, await loadDocs($, options))
-      : quickRules(text, isFirst)
+    // Mid-conversation and vague: ask the conversation what it points at.
+    // null when the check is off, refused or unreadable: then the rules below decide, as before.
+    const context = !isFirst && options.contextCheck !== false && leansOnContext(text)
+      ? await contextCheck($, text)
+      : null
+    if (context && context.clear) {
+      if (!headless) {
+        $.ui.toast('"' + context.word + '" = ' + context.referent, { timeoutMs: 8000 })
+        $.ui.status(m + ' mode · "' + context.word + '" = ' + context.referent)
+      }
+      return next(e)
+    }
+
+    const verdict = context
+      ? { pass: false, reason: context.reason, suggestion: context.rewrites.join(' | ') }
+      : m === 'project'
+        ? await projectGate($, text, isFirst, await loadDocs($, options))
+        : quickRules(text, isFirst)
     if (verdict.pass) return next(e)
+
+    // Ambiguous in context: once the prompt is back in the box, offer the rewrites to pick
+    if (context && !headless && context.rewrites.length >= 2) {
+      $.clock.after(50, () => pickRewrite($, context.rewrites).catch((err) => $.ui.log('pick failed: ' + err.message, { to: 'debug' })))
+    }
 
     // Bounce: tell the user why (Claude Code puts the prompt back in the box to fix)
     bounces += 1
     // The toast shows the fix when there is one, else the reason
-    if (!headless) $.ui.toast('Bounced. ' + (verdict.suggestion || verdict.reason), { timeoutMs: 8000 })
+    if (!headless && !context) $.ui.toast('Bounced. ' + (verdict.suggestion || verdict.reason), { timeoutMs: 8000 })
     // One line: a drop reason with newlines in it is mangled
     return { drop: 'prompt-bouncer: ' + verdict.reason + (verdict.suggestion ? ' Try: ' + verdict.suggestion : '') + ' (Send it anyway: /force <prompt>)' }
   }).catch(($, e, next) => next(e))
@@ -97,6 +124,64 @@ export function register(on, options) {
 // The mode: /bouncer override, then PROMPT_BOUNCER_MODE, then /config
 async function currentMode($, options) {
   return [modeOverride, await $.env.get('PROMPT_BOUNCER_MODE'), options.mode].find((m) => MODES.includes(m)) ?? 'quick'
+}
+
+// A short prompt that points at something without naming it: "fix it", "that bug"
+export function leansOnContext(text) {
+  if (CONFIRM.test(text.trim())) return false
+  if (text.split(/\s+/).length > 15 || ANCHOR.test(text)) return false
+  return BARE_PRONOUN.test(text) || VAGUE_NOUNS.test(text)
+}
+
+// The side question: the prompt, put to the live conversation on its cached prefix.
+// It runs no tools, and the model is the conversation's own, so the prefix is a cache read.
+export function judgePrompt(text) {
+  return 'Side question, not a request: do not act on it, you have no tools, answer straight away ' +
+    'without thinking it over. I am about to send you this next prompt:\n\n<prompt>\n' + text +
+    '\n</prompt>\n\nFrom our conversation so far, is it unambiguous what its vague words ("it", "that", ' +
+    '"the thing" and so on) refer to? It is ambiguous if they could point at two or more different ' +
+    'things we discussed. Reply with JSON only, no code fence: {"clear": true, "word": "<the vague ' +
+    'word or phrase>", "referent": "<under 12 words: what it refers to>"} or {"clear": false, "word": ' +
+    '"<the vague word>", "reason": "<one short sentence naming the candidates>", "rewrites": ["<the ' +
+    'prompt rewritten to name one candidate concretely, with file or function names, under 20 words>", ' +
+    '"<another candidate>", "<optionally: all of them>"]}. No em or en dashes.'
+}
+
+// Ask the conversation. Returns { clear, word, referent } or { clear: false, word, reason,
+// rewrites }, or null when the check can't run: `from` refused (an older Claude Code, after a
+// compaction, no turn yet), no answer, or no JSON
+async function contextCheck($, text) {
+  try {
+    const r = await $.model.complete({ from: {}, prompt: judgePrompt(text), maxTokens: 1024, timeoutMs: 20000 })
+    if (!r.isAnswered) return null
+    return readVerdict(r.text)
+  } catch (err) {
+    $.ui.log('context check unavailable: ' + err.message, { to: 'debug' })
+    return null
+  }
+}
+
+// The judge's JSON as a verdict, or null when it is not one
+export function readVerdict(reply) {
+  let json
+  try {
+    json = JSON.parse(reply.slice(reply.indexOf('{'), reply.lastIndexOf('}') + 1))
+  } catch {
+    return null
+  }
+  const word = String(json.word || 'it')
+  if (json.clear === true && json.referent) return { clear: true, word, referent: String(json.referent) }
+  const rewrites = (Array.isArray(json.rewrites) ? json.rewrites : []).map(String).filter((r) => r.trim()).slice(0, 3)
+  if (json.clear === false && rewrites.length) {
+    return { clear: false, word, reason: String(json.reason || '"' + word + '" could mean more than one thing.'), rewrites }
+  }
+  return null
+}
+
+// Offer the rewrites in Claude Code's own question dialog; the pick goes in the prompt box
+async function pickRewrite($, rewrites) {
+  const pick = await $.ui.ask('Which one did you mean?', { options: rewrites, header: 'Bouncer' })
+  if (pick && pick.trim()) await $.prompt.fill({ text: pick.trim() })
 }
 
 // Quick mode: no model, just patterns. Short + vague + nothing named = bounce.
