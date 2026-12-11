@@ -86,7 +86,7 @@ export function register(on, options) {
 
     // Ambiguous in context: once the prompt is back in the box, offer the rewrites to pick
     if (context && !headless && context.rewrites.length >= 2) {
-      $.clock.after(50, () => pickRewrite($, context.rewrites).catch((err) => $.ui.log('pick failed: ' + err.message, { to: 'debug' })))
+      $.clock.after(50, () => pickRewrite($, context.rewrites, text))
     }
 
     // Bounce: tell the user why (Claude Code puts the prompt back in the box to fix)
@@ -178,10 +178,23 @@ export function readVerdict(reply) {
   return null
 }
 
-// Offer the rewrites in Claude Code's own question dialog; the pick goes in the prompt box
-async function pickRewrite($, rewrites) {
-  const pick = await $.ui.ask('Which one did you mean?', { options: rewrites, header: 'Bouncer' })
-  if (pick && pick.trim()) await $.prompt.fill({ text: pick.trim() })
+// Offer the rewrites in Claude Code's own question dialog; the pick goes in the prompt box.
+// The dialog answers from the prompt box, so empty it first (the drop put the prompt back),
+// and put the prompt back if the dialog is dismissed. One dialog at a time.
+let asking = false
+async function pickRewrite($, rewrites, original) {
+  if (asking) return
+  asking = true
+  try {
+    await $.prompt.fill({ text: '' })
+    const pick = await $.ui.ask('Which one did you mean?', { options: rewrites, header: 'Bouncer' })
+    await $.prompt.fill({ text: pick && pick.trim() ? pick.trim() : original })
+  } catch (err) {
+    $.ui.log('rewrite not picked: ' + err.message, { to: 'debug' })
+    await $.prompt.fill({ text: original }).catch(() => {})
+  } finally {
+    asking = false
+  }
 }
 
 // Quick mode: no model, just patterns. Short + vague + nothing named = bounce.

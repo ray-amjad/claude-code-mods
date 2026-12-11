@@ -73,7 +73,7 @@ test('an ambiguous "it" is bounced, and the picked rewrite fills the prompt box'
 
   expect('drop' in r && r.drop).toContain('Fix divide() in math.js')
   expect(seen.questions).toEqual(['Which one did you mean?'])
-  expect(seen.fills).toEqual(['Fix divide() in math.js'])
+  expect(seen.fills).toEqual(['', 'Fix divide() in math.js'])
 })
 
 test('a refused side question falls back to the rules: a mid-conversation "it" passes, "the thing" bounces', async ($, on) => {

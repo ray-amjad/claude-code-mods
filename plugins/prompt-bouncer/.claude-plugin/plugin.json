@@ -1,6 +1,6 @@
 {
   "name": "prompt-bouncer",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Bounces vague prompts before Claude sees them, and suggests the project's own term",
   "author": {
     "name": "Ray Amjad",
@@ -8,6 +8,7 @@
   },
   "repository": "https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/prompt-bouncer",
   "license": "MIT",
+  "engines": { "claude-code": ">=2.1.341" },
   "userConfig": {
     "mode": {
       "type": "string",
@@ -30,6 +31,12 @@
       "title": "Max characters of docs",
       "description": "Docs past this size are cut, so the gate stays cheap.",
       "default": 20000
+    },
+    "contextCheck": {
+      "type": "boolean",
+      "title": "Ask the conversation what \"it\" means",
+      "description": "Mid-conversation, a vague prompt (\"fix it\") goes to the live conversation as one side question. Clear: it passes. Ambiguous: it is bounced with rewrites to pick.",
+      "default": true
     }
   }
 }
