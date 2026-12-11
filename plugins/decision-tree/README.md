@@ -10,10 +10,29 @@ After every turn:
 2. **Haiku confirms it.** It answers `YES` if you have to decide something before work can go on, `NO` for "anything else?" and other pleasantries.
 3. **A fork explains the choice.** `$.model.fork` replays the session's own transcript (served from the prompt cache), so it knows everything Claude knew. It has no tools and replies with JSON: the question, the context you need, each option with what it leads to and its pros and cons, and a recommendation.
 4. **The pane draws it.** One box per option, the recommended one in green, and an Explore button on each. The last box is **Other**: type your own answer and press Enter.
+5. **Cheap previews.** With 4 options or fewer, each option also gets a line on what breaks first if you pick it (see below).
 
 You answer Claude in the prompt as usual. Nothing in the pane goes back to Claude.
 
 Does nothing in -p / SDK sessions, unless `DECISION_TREE_WAIT=1` is set (see below).
+
+## Cheap previews
+
+Exploring an option is a whole `claude -p` run. A preview is one side question per option, asked of the main conversation itself:
+
+```js
+$.model.complete({ from: {}, prompt: 'If we pick "SQLite", what breaks first, or what is the main risk? 2 lines.' })
+```
+
+`from: {}` sends the question after the conversation's last request, so the API serves everything before it from the prompt cache and the model answers with all the context Claude had. It runs no tools. The previews for every option go out at once and come back in a few seconds; each shows under its option in yellow, with what it cost, for example `18.4k in, 98% cached · 52 out`. The line under the options adds them up.
+
+- A question with more options than `previewMax` (4) gets none until you press **Preview risks** or run `/explain preview`.
+- Your own answer from the Other box gets a preview too, once the others have theirs.
+- Asked for while the question is still being explained or a batch is running, previews run as soon as it is done. A preview that failed (an overloaded API, say) is tried again by **Preview risks** or `/explain preview`.
+- Only the top question has previews: a branch's options live in a forked session the main conversation never saw.
+- If Claude Code refuses `from` (an older version, or after a compaction) the previews are dropped and the pane is as it was before.
+
+Explore stays the way to go deeper.
 
 ## Exploring
 
@@ -40,6 +59,7 @@ Every branch is its own session file, so the main conversation never sees any of
 | `/explain` | Open the pane for the latest question |
 | `/explain b` | Explore option B (A to H) |
 | `/explain other <answer>` | Explore your own answer |
+| `/explain preview` | Preview the main risk of every option of the top question |
 | `/explain map` | Show the map |
 | `/explain back`, `/explain top` | Move up the tree |
 | `/explain continue` | Open the current branch as a live session |
@@ -57,12 +77,14 @@ Answer `y` to add the marketplace, then pick a scope.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `gateModel` | `haiku` | The model that answers `YES` or `NO` |
+| `previewMax` | `4` | A question with this many options or fewer gets previews straight away; `0` only when asked |
 
 ## Limits
 
 - Claude Code only opens a pane nobody asked for in a terminal at least 144 columns wide. In a narrower one you get a toast; run `/explain` and the pane opens above the prompt.
 - The tree lives in the mod's memory. A new question, a restart or a reload clears it; the branch sessions stay on disk and can still be resumed by id.
 - `--resume-session-at` is an undocumented Claude Code flag (tested on 2.1.296). If the mod can't find the message to cut at, it forks from the latest point and says so.
+- Previews need Claude Code 2.1.341 or later. They run on the session's own model (that is what the cache holds), so each costs the uncached tail plus a short reply.
 - Each branch is a full `claude -p` run with a turn's cost, and its session file stays in the project's history.
 
 ## Develop

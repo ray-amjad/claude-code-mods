@@ -1,6 +1,6 @@
 {
   "name": "decision-tree",
-  "version": "0.2.4",
+  "version": "0.3.1",
   "description": "When Claude ends a reply with a question, explains the choice in a side pane and lets you explore any option, or your own, in a real forked session",
   "author": {
     "name": "Ray Amjad",
@@ -8,12 +8,19 @@
   },
   "repository": "https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/decision-tree",
   "license": "MIT",
+  "engines": { "claude-code": ">=2.1.341" },
   "userConfig": {
     "gateModel": {
       "type": "string",
       "title": "Gate model",
       "description": "The small model that confirms a reply really asks you to decide something.",
       "default": "haiku"
+    },
+    "previewMax": {
+      "type": "number",
+      "title": "Preview up to N options",
+      "description": "A question with this many options or fewer gets a cheap risk preview per option straight away. More: press Preview risks or run /explain preview. 0 previews only when asked.",
+      "default": 4
     }
   }
 }
