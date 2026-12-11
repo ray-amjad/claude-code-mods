@@ -59,7 +59,8 @@ test('tokenNote and sumUsage', async () => {
 })
 
 // The whole turn, in a -p run that waits: regex, gate, fork, then previews
-async function turn($: any, on: any, labels: string[], refuse = false) {
+// fail: labels whose preview fails once with a 529; hold: a promise the fork waits on
+async function turn($: any, on: any, labels: string[], refuse = false, { fail = [] as string[], hold = null as null | Promise<void>, started = () => {} } = {}) {
   mock.store(on, {})
   mock.env(on, { DECISION_TREE_WAIT: '1' })
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
@@ -69,14 +70,25 @@ async function turn($: any, on: any, labels: string[], refuse = false) {
     if (!e.from) return { value: { isAnswered: true, text: 'YES', usage: USAGE } } as never
     sides.push(e)
     if (refuse) throw new Error('from refused')
+    const label = e.prompt.match(/"([^"]+)"/)[1]
+    if (fail.includes(label)) {
+      fail = fail.filter(l => l !== label)
+      return { value: { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: USAGE } } as never
+    }
     return { value: { isAnswered: true, text: 'Risk for ' + e.prompt.match(/"([^"]+)"/)[1], usage: USAGE } } as never
   })
   const forks: any[] = []
-  on('model.fork', (_$: any, e: any) => { forks.push(e); return { value: { isAnswered: true, text: tree(labels), usage: USAGE } } as never })
+  on('model.fork', async (_$: any, e: any) => {
+    forks.push(e)
+    started()
+    if (hold) await hold
+    return { value: { isAnswered: true, text: tree(labels), usage: USAGE } } as never
+  })
   on('turn.complete', (_$: any, e: any) => ({ text: e.answer }) as never)
   await $.session.start({ cwd: '/w', surface: null, isInteractive: false })
-  await $.turn.complete({ turnId: 't', answer: QUESTION, durationMs: 1, isAborted: false, reason: 'answer' } as never)
-  return { sides, forks }
+  const done = $.turn.complete({ turnId: 't', answer: QUESTION, durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  if (!hold) await done
+  return { sides, forks, done }
 }
 
 test('a question with 4 or fewer options gets a preview per option after the explanation', async ($, on) => {
@@ -100,4 +112,28 @@ test('a refused from leaves the explanation as it was', async ($, on) => {
 
   expect(forks.length).toBe(1)
   expect(sides.length).toBe(2)
+})
+
+test('/explain preview while the question is still being explained runs once it is ready', async ($, on) => {
+  let release = () => {}
+  const hold = new Promise<void>(r => { release = r })
+  let started = () => {}
+  const forkStarted = new Promise<void>(r => { started = r })
+  const { sides, done } = await turn($, on, ['A', 'B', 'C', 'D', 'E'], false, { hold, started })
+  await forkStarted
+  await $.command.run({ command: 'explain', args: 'preview' } as never)
+  expect(sides.length).toBe(0)
+  release()
+  await done
+
+  expect(sides.length).toBe(5)
+})
+
+test('a failed preview is tried again by /explain preview, and only that one', async ($, on) => {
+  const { sides } = await turn($, on, ['A JSON file', 'SQLite', 'Postgres'], false, { fail: ['SQLite'] })
+  expect(sides.length).toBe(3)
+  await $.command.run({ command: 'explain', args: 'preview' } as never)
+
+  expect(sides.length).toBe(4)
+  expect(sides[3].prompt).toContain('"SQLite"')
 })

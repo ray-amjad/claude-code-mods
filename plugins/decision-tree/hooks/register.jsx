@@ -123,7 +123,8 @@ async function explainRoot($, answer) {
   if (root !== node) return
   $.ui.invalidate('ui.render')
   // A few options: preview each one's main risk straight away. More: only when asked.
-  if (node.status === 'ready' && node.data.options.length && node.data.options.length <= previewMax) {
+  // Or asked for while the explanation was still coming (/explain preview, Other)
+  if (node.status === 'ready' && node.data.options.length && (node.data.options.length <= previewMax || node.previewWanted)) {
     await runPreviews($, node)
   }
 }
@@ -131,10 +132,18 @@ async function explainRoot($, answer) {
 // Cheap previews: for each option, one side question on the main conversation's cached
 // prefix ($.model.complete with from), all in parallel. No tools, a 2-line answer each.
 // Only the root question has them: a branch's options live in a forked session.
+// Asked while the tree is busy (still explaining, or a batch running), it is queued: the
+// explanation or the batch runs it when done. An option whose preview failed is tried again.
 async function runPreviews($, node) {
-  if (node !== root || !node.data || node.previewing) return
+  if (!node || node !== root) return
+  if (!node.data || node.previewing) {
+    node.previewWanted = true
+    return
+  }
+  node.previewWanted = false
+  node.previewsOff = undefined
   const options = node.data.options
-  const todo = options.map((o, i) => i).filter(i => !(node.previews || [])[i]).slice(0, MAX_PREVIEWS)
+  const todo = options.map((o, i) => i).filter(i => needsPreview(node, i)).slice(0, MAX_PREVIEWS)
   if (!todo.length) return
   node.previews = node.previews || []
   node.previewing = true
@@ -154,7 +163,12 @@ async function runPreviews($, node) {
     $.ui.log('decision-tree: previews unavailable: ' + results[0].reason)
   }
   $.ui.invalidate('ui.render')
+  // Asked again while this batch ran (Other, the button): run what is still missing
+  if (node.previewWanted) await runPreviews($, node)
 }
+
+// An option with no preview yet, or one that failed
+const needsPreview = (node, i) => !(node.previews || [])[i] || node.previews[i].status === 'failed'
 
 // Explore from a command or the pane: a failure is logged, never left unhandled
 const startExplore = ($, i, own) => explore($, i, own).catch(err => $.ui.log('explore failed: ' + err))
@@ -442,7 +456,7 @@ export function register(on, options) {
     }
     // Preview risks: the top question, ready, with an option that has no preview yet
     const canPreview = !path.length && node.status === 'ready' && !node.previewing && !node.previewsOff &&
-      node.data.options.some((o, i) => !(node.previews || [])[i])
+      node.data.options.some((o, i) => needsPreview(node, i))
     const nav = (
       <Box gap={2} marginTop={1}>
         {path.length ? <Button key="back" label="Back" onPress={() => { path = path.slice(0, -1); $.ui.invalidate('ui.render') }} /> : null}

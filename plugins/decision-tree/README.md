@@ -28,6 +28,7 @@ $.model.complete({ from: {}, prompt: 'If we pick "SQLite", what breaks first, or
 
 - A question with more options than `previewMax` (4) gets none until you press **Preview risks** or run `/explain preview`.
 - Your own answer from the Other box gets a preview too, once the others have theirs.
+- Asked for while the question is still being explained or a batch is running, previews run as soon as it is done. A preview that failed (an overloaded API, say) is tried again by **Preview risks** or `/explain preview`.
 - Only the top question has previews: a branch's options live in a forked session the main conversation never saw.
 - If Claude Code refuses `from` (an older version, or after a compaction) the previews are dropped and the pane is as it was before.
 
