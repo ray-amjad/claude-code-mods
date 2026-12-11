@@ -25,8 +25,11 @@ test('readVerdict takes the judge JSON and nothing else', async () => {
 })
 
 // A session mid-conversation, in quick mode; the judge answers `reply`, or throws (a refused `from`)
-function wire(on: any, reply: string | Error, seen: { asks: any[]; toasts: string[]; fills: string[]; questions: string[] }, messages: unknown[] = HISTORY) {
-  mock.env(on, {})
+function wire(on: any, reply: string | Error, seen: { gates: any[]; asks: any[]; toasts: string[]; fills: string[]; questions: string[] }, messages: unknown[] = HISTORY, gate: string | null = null) {
+  // gate: project mode, and what its glossary check (a call with no `from`) answers
+  mock.env(on, gate ? { PROMPT_BOUNCER_MODE: 'project' } : {})
+  on('session.root', () => ({ value: '/w' }) as never)
+  on('fs.exists', () => ({ value: false }) as never)
   const clock = mock.clock(on)
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: undefined }) as never)
@@ -36,6 +39,10 @@ function wire(on: any, reply: string | Error, seen: { asks: any[]; toasts: strin
   on('prompt.submit', (_$: any, e: any) => ({ text: e.text }))
   on('ui.toast', (_$: any, e: any) => { seen.toasts.push(e.text); return { value: undefined } as never })
   on('model.complete', (_$: any, e: any) => {
+    if (!e.from) {
+      seen.gates.push(e)
+      return { value: { isAnswered: true, text: gate, usage: USAGE } } as never
+    }
     seen.asks.push(e)
     if (reply instanceof Error) throw reply
     return { value: { isAnswered: true, text: reply, usage: USAGE } } as never
@@ -49,7 +56,7 @@ function wire(on: any, reply: string | Error, seen: { asks: any[]; toasts: strin
   on('prompt.fill', (_$: any, e: any) => { seen.fills.push(e.text); return { isFilled: true } as never })
   return clock
 }
-const fresh = () => ({ asks: [] as any[], toasts: [] as string[], fills: [] as string[], questions: [] as string[] })
+const fresh = () => ({ gates: [] as any[], asks: [] as any[], toasts: [] as string[], fills: [] as string[], questions: [] as string[] })
 
 test('a clear "it" passes, and the toast says what it was taken to mean', async ($, on) => {
   const seen = fresh()
@@ -96,4 +103,29 @@ test('the first prompt and a plain "do it" ask no model', async ($, on) => {
 
   expect('drop' in first).toBe(true)
   expect(seen.asks.length).toBe(0)
+})
+
+const CLEAR_RETRY = '{"clear": true, "word": "that retry thing", "referent": "the nightly retry of failed card charges"}'
+
+test('project mode: a clear "it" still goes through the glossary gate, which can bounce it', async ($, on) => {
+  const seen = fresh()
+  wire(on, CLEAR_RETRY, seen, HISTORY, '{"pass": false, "reason": "This project calls that the Dunning Run.", "suggestion": "Fix the Dunning Run"}')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const r = await $.prompt.submit({ text: 'fix that retry thing' })
+
+  expect(seen.asks.length).toBe(1)
+  expect(seen.gates.length).toBe(1)
+  expect('drop' in r && r.drop).toContain('Dunning Run')
+  expect(seen.toasts).toEqual(['Bounced. Fix the Dunning Run'])
+})
+
+test('project mode: a clear "it" the glossary accepts passes, with what it was taken to mean', async ($, on) => {
+  const seen = fresh()
+  wire(on, CLEAR_RETRY, seen, HISTORY, '{"pass": true}')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const r = await $.prompt.submit({ text: 'fix that retry thing' })
+
+  expect('drop' in r).toBe(false)
+  expect(JSON.stringify(seen.gates[0].prompt)).toContain('the nightly retry of failed card charges')
+  expect(seen.toasts).toEqual(['"that retry thing" = the nightly retry of failed card charges'])
 })

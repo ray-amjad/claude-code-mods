@@ -35,6 +35,7 @@ $.model.complete({ from: {}, prompt: 'I am about to send "fix it". Is it clear w
 - **Ambiguous**: the prompt is bounced, and Claude Code's question dialog offers 2 or 3 rewrites built from the conversation, each naming the file or function: `Fix divide in math.js so it throws on division by zero`. Pick one and it fills the prompt box; press Enter to send it. Esc puts your prompt back.
 - It only runs mid-conversation, on a prompt of 15 words or fewer that leans on "it", "that", "the thing" and so on and names nothing. Short answers such as `yes`, `do it` or `go ahead` never ask.
 - If the check can't run (Claude Code before 2.1.341, a refused `from` after a compaction, no answer, no JSON), the rules decide as before: in quick mode a mid-conversation "it" passes and "the thing" bounces.
+- In project mode a clear prompt still goes through the glossary check: the conversation settles what "it" points at, never the project's terms. `fix that retry thing` is bounced for "retry thing" even when it is clear which retry you mean.
 - Turn it off with the `contextCheck` setting.
 
 ## Install

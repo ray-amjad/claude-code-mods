@@ -69,30 +69,31 @@ export function register(on, options) {
     const context = !isFirst && options.contextCheck !== false && leansOnContext(text)
       ? await contextCheck($, text)
       : null
-    if (context && context.clear) {
-      if (!headless) {
+    // The context check settles only what "it" points at. In project mode a clear prompt
+    // still goes through the glossary gate: the conversation never overrides the project's terms.
+    const ambiguous = context && !context.clear
+    const verdict = ambiguous
+      ? { pass: false, reason: context.reason, suggestion: context.rewrites.join(' | ') }
+      : m === 'project'
+        ? await projectGate($, text, isFirst, await loadDocs($, options), context)
+        : context ? { pass: true } : quickRules(text, isFirst)
+    if (verdict.pass) {
+      if (context && !headless) {
         $.ui.toast('"' + context.word + '" = ' + context.referent, { timeoutMs: 8000 })
         $.ui.status(m + ' mode · "' + context.word + '" = ' + context.referent)
       }
       return next(e)
     }
 
-    const verdict = context
-      ? { pass: false, reason: context.reason, suggestion: context.rewrites.join(' | ') }
-      : m === 'project'
-        ? await projectGate($, text, isFirst, await loadDocs($, options))
-        : quickRules(text, isFirst)
-    if (verdict.pass) return next(e)
-
     // Ambiguous in context: once the prompt is back in the box, offer the rewrites to pick
-    if (context && !headless && context.rewrites.length >= 2) {
+    if (ambiguous && !headless && context.rewrites.length >= 2) {
       $.clock.after(50, () => pickRewrite($, context.rewrites, text))
     }
 
     // Bounce: tell the user why (Claude Code puts the prompt back in the box to fix)
     bounces += 1
     // The toast shows the fix when there is one, else the reason
-    if (!headless && !context) $.ui.toast('Bounced. ' + (verdict.suggestion || verdict.reason), { timeoutMs: 8000 })
+    if (!headless && !ambiguous) $.ui.toast('Bounced. ' + (verdict.suggestion || verdict.reason), { timeoutMs: 8000 })
     // One line: a drop reason with newlines in it is mangled
     return { drop: 'prompt-bouncer: ' + verdict.reason + (verdict.suggestion ? ' Try: ' + verdict.suggestion : '') + ' (Send it anyway: /force <prompt>)' }
   }).catch(($, e, next) => next(e))
@@ -213,7 +214,8 @@ function quickRules(text, isFirst) {
 }
 
 // Project mode: Haiku reads the project's docs and judges the prompt
-async function projectGate($, text, isFirst, docs) {
+// context: a clear context verdict, so the gate judges the project's terms, not what "it" means
+async function projectGate($, text, isFirst, docs, context) {
   const r = await $.model.complete({
     model: 'haiku',
     maxTokens: 300,
@@ -226,6 +228,8 @@ async function projectGate($, text, isFirst, docs) {
         text: 'A developer is about to send this prompt to a coding agent' +
           (isFirst ? ' as the FIRST message of a new session (so "it" or "that" points at nothing)' : ' mid-conversation (short follow-ups like "yes" or "do it" are fine)') +
           ':\n\n<prompt>\n' + text + '\n</prompt>\n\n' +
+          (context ? 'From the conversation, "' + context.word + '" refers to ' + context.referent +
+            ', so do not bounce it for (2); judge only (1).\n\n' : '') +
           'Bounce it if EITHER is true: (1) it uses a loose word where the docs define a precise term ' +
           '(any word in the glossary\'s "Not" column, or a close paraphrase of one, always bounces), or ' +
           '(2) the agent would have to guess what it refers to, because it names no file, feature or component. ' +
