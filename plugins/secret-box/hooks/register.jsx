@@ -18,6 +18,7 @@
 import { psPlain, redact } from './redact.ts'
 import { keepSecret } from './detect.ts'
 import { commitBlockReason, isAbsolute, isEnvFile, isWindows } from './commit-guard.js'
+import { loadLedger, nameKey, recordUse, registerLedgerPane } from './ledger.jsx'
 
 const TOOL = 'mcp__secret-box__request_secret'
 const PANE = 'secret-box'
@@ -47,14 +48,20 @@ const psMasked = command => command.replace(PS_QUOTED, (m, _, at) => m[0] === '#
 const psCalledGit = command => command.replace(/&[ \t]*(["'])(?:[^"'\n]*[\\/])?git(?:\.exe)?\1(?![^\s;|&)}])/gi, 'git')
 
 export function register(on, options) {
-  // request_secret answers with a live placeholder: keep it live
-  redact(on, options || {}, { name: 'secret-box', liveTools: [TOOL] })
+  // request_secret answers with a live placeholder: keep it live.
+  // Each call handed a real value goes into the usage ledger (./ledger.jsx).
+  redact(on, options || {}, { name: 'secret-box', liveTools: [TOOL], onUse: recordUse })
+  registerLedgerPane(on)
 
   // 1. Give Claude the tool, and teach the vault the secrets already in .env
   on('session.start', async ($, e, next) => {
     // The box needs a person to paste into, so a headless run gets no request_secret tool
-    if (e.isInteractive !== false) await registerBox($)
+    if (e.isInteractive !== false) {
+      await registerBox($)
+      await $.command.register({ name: 'secrets', description: 'secret-box: /secrets ledger shows every tool call that used a secret' })
+    }
     await learnDotenv($, ['.env'])
+    await loadLedger($)
     return next(e)
   })
 
@@ -162,6 +169,7 @@ export function register(on, options) {
       const dir = (await $.session.root().catch(() => '')) || await $.session.cwd()
       const where = await saveToDotenv($, dir, file, name, value)
       const tag = keepSecret(value)
+      nameKey(tag, name)
       $.ui.toast(`${name} saved to ${where}`)
       // The ONLY things Claude learns: the name, the place, and a placeholder
       // The safe way first: a placeholder in a command that leaves the machine
@@ -278,7 +286,7 @@ async function learnDotenv($, files) {
         // The value as the file holds it and as it means: a command can print either
         const raw = m[3].trim()
         for (const value of new Set([unquote(raw), raw.replace(/^["']|["']$/g, '')])) {
-          if (value.length >= 6) keepSecret(value)
+          if (value.length >= 6) nameKey(keepSecret(value), m[2])
         }
       }
     } catch {}

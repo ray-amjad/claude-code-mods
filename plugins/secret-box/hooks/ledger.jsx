@@ -1,0 +1,188 @@
+// The usage ledger: every tool call that was handed a secret, which key, which
+// tool, where it went (the host for a command or a fetch, else the file or the
+// command), which agent made it, and when. A key sent to a host it has not been
+// sent to before is flagged on the tool's row and in a toast.
+//
+// It never holds a secret value. The redactor (./redact.ts) calls recordUse
+// with the call as Claude wrote it (placeholders, not values) and the
+// placeholders it swapped for real values. So the command the ledger keeps is
+// the placeholder version.
+//
+// This session's entries live in memory. At each turn's end they are added to
+// the plugin's $.store (a JSON file under the user's Claude Code config folder,
+// not in the project), one ledger per project folder, with the hosts each named
+// key has gone to, so a host seen in an earlier session is not new.
+
+const PANE = 'secret-box-ledger'
+const MAX_ENTRIES = 200 // kept per project in $.store
+const MAX_HOSTS = 50 // per key
+
+// Placeholder -> the variable name it stands for (STRIPE_SECRET_KEY), learned
+// from .env and from request_secret. Placeholders are random per session, so
+// only names are kept between sessions.
+const names = new Map()
+export const nameKey = (tag, name) => { if (tag && name) names.set(tag, name) }
+
+// This session: its id, its entries, the ones not yet in the store, and the
+// hosts each key has gone to (from the store at session start, then this session)
+const state = { session: '', entries: [], unsaved: [], known: {} }
+
+// For tests: start from nothing
+export const resetLedger = () => {
+  names.clear()
+  Object.assign(state, { session: '', entries: [], unsaved: [], known: {} })
+}
+export const ledgerEntries = () => state.entries
+
+// Hosts a command or a URL names: scheme://[user[:pass]@]host[:port]
+const URL_HOST = /\b(?:https?|wss?|ftp):\/\/(?:[^\s/@'"`<>]*@)?(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?/g
+export function hostsOf(text) {
+  const out = []
+  for (const m of String(text || '').matchAll(URL_HOST)) {
+    const host = m[1].toLowerCase().replace(/\.$/, '') + (m[2] ? `:${m[2]}` : '')
+    if (!out.includes(host)) out.push(host)
+  }
+  return out
+}
+
+// Where a call sends what it was handed: the hosts of any URL it names, else
+// the file it writes or reads, else the start of the command
+export function targetOf(e) {
+  const command = typeof e.command === 'string' ? e.command : ''
+  const hosts = hostsOf([command, e.url, e.file_path, e.path].filter(x => typeof x === 'string').join(' '))
+  if (hosts.length) return { hosts, target: hosts.join(', ') }
+  const file = [e.file_path, e.notebook_path, e.path].find(x => typeof x === 'string' && x)
+  if (file) return { hosts: [], target: file }
+  const first = command.trim().split(/\s+/).slice(0, 3).join(' ')
+  return { hosts: [], target: first || e.tool }
+}
+
+const shorten = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+
+// The redactor's onUse. Synchronous on purpose: the hook API never hands `$`
+// to a callback, so the store write waits for the turn's end (saveLedger).
+// Returns the line to show when a key went to a host that is new for it.
+export function recordUse(e, tags, isRefused) {
+  const { hosts, target } = targetOf(e)
+  const command = typeof e.command === 'string' ? shorten(e.command.replace(/\s+/g, ' ').trim(), 160) : ''
+  const flagged = []
+  for (const tag of tags) {
+    const key = names.get(tag) || tag
+    const seen = state.known[key] || []
+    // The first host a key goes to is where it is expected to go; a later different one is new.
+    // A refused call sent nothing, so it teaches nothing and flags nothing.
+    const newHosts = isRefused ? [] : hosts.filter(h => seen.length > 0 && !seen.includes(h))
+    if (!isRefused && hosts.length) state.known[key] = [...seen, ...hosts.filter(h => !seen.includes(h))].slice(-MAX_HOSTS)
+    const entry = { at: Date.now(), session: state.session, key, tool: e.tool, hosts, newHosts, target, command, agent: e.agentId || 'main', refused: isRefused }
+    state.entries.push(entry)
+    state.unsaved.push(entry)
+    if (newHosts.length) flagged.push(`${key} → ${newHosts.join(', ')}`)
+  }
+  if (state.entries.length > MAX_ENTRIES) state.entries.splice(0, state.entries.length - MAX_ENTRIES)
+  return flagged.length ? `secret-box: ⚠ sent to a new host: ${flagged.join('; ')} (/secrets ledger)` : undefined
+}
+
+const storeKey = root => `ledger:${root}`
+async function projectRoot($) {
+  return (await $.session.root().catch(() => '')) || (await $.session.cwd())
+}
+
+async function readStore($, root) {
+  const held = await $.store.get(storeKey(root), { isVersioned: true })
+  const value = held && held.value && typeof held.value === 'object' ? held.value : {}
+  return { known: value.known || {}, entries: Array.isArray(value.entries) ? value.entries : [], version: held ? held.version : 0 }
+}
+
+// At session start: which hosts each named key has gone to in this project
+export async function loadLedger($) {
+  try {
+    state.session = await $.session.id().catch(() => '')
+    const stored = await readStore($, await projectRoot($))
+    // Placeholders from an earlier session mean nothing now: names only
+    for (const [key, hosts] of Object.entries(stored.known)) {
+      if (!key.startsWith('[REDACTED-') && Array.isArray(hosts)) state.known[key] = [...new Set([...(state.known[key] || []), ...hosts])]
+    }
+  } catch {}
+}
+
+// Adds this session's new entries and hosts to the store: a compare-and-set,
+// tried a few times, since parallel sessions in one project share the ledger
+export async function saveLedger($) {
+  if (state.unsaved.length === 0) return
+  const root = await projectRoot($)
+  for (let tries = 0; tries < 4; tries++) {
+    const stored = await readStore($, root)
+    const known = { ...stored.known }
+    for (const [key, hosts] of Object.entries(state.known)) {
+      if (!key.startsWith('[REDACTED-')) known[key] = [...new Set([...(known[key] || []), ...hosts])].slice(-MAX_HOSTS)
+    }
+    const value = { known, entries: [...stored.entries, ...state.unsaved].slice(-MAX_ENTRIES) }
+    const r = await $.store.set(storeKey(root), value, { ifVersion: stored.version })
+    if (!r || r.isSet !== false) {
+      state.unsaved = []
+      return
+    }
+  }
+}
+
+export function registerLedgerPane(on) {
+  on('command.run', { command: 'secrets' }, async ($, e) => {
+    const arg = String(e.args || '').trim()
+    if (arg && arg !== 'ledger') return { text: 'Usage: /secrets ledger' }
+    await $.ui.open({ id: PANE, title: 'Secret ledger' })
+    return { text: 'Secret ledger opened.' }
+  })
+
+  // The store write waits for the turn's end, off the tool call's path
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    await saveLedger($).catch(() => undefined)
+    return r
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const mine = state.entries
+    const flagged = mine.filter(entry => entry.newHosts.length)
+    const room = Math.max(1, Math.floor((((e.viewport && e.viewport.rows) || 24) - 8) / 2))
+    const keys = Object.entries(state.known).filter(([key]) => !key.startsWith('[REDACTED-') || mine.some(entry => entry.key === key))
+    const time = at => new Date(at).toTimeString().slice(0, 8)
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        <Box>
+          <Text bold>{`${mine.length} secret use${mine.length === 1 ? '' : 's'} this session`}</Text>
+          {flagged.length > 0 && <Text color="red" bold>{`  ⚠ ${flagged.length} to a new host`}</Text>}
+        </Box>
+        {mine.length === 0 && <Text dimColor>No tool call has been handed a secret yet.</Text>}
+        {mine.slice(-room).reverse().map(entry => (
+          <Box flexDirection="column" marginTop={1}>
+            <Box>
+              <Text dimColor>{`${time(entry.at)} `}</Text>
+              <Text color="yellow">{entry.key}</Text>
+              <Text>{` → ${entry.tool} · `}</Text>
+              {entry.hosts.length
+                ? entry.hosts.map(host => (entry.newHosts.includes(host)
+                    ? <Text color="red" bold>{`⚠ ${host} (new host) `}</Text>
+                    : <Text color="green">{`${host} `}</Text>))
+                : <Text>{`${entry.target} `}</Text>}
+              <Text dimColor>{`· ${entry.agent === 'main' ? 'main' : `subagent ${String(entry.agent).slice(0, 8)}`}`}</Text>
+              {entry.refused && <Text color="red"> · refused</Text>}
+            </Box>
+            {entry.command && <Text dimColor>{`   $ ${entry.command}`}</Text>}
+          </Box>
+        ))}
+        {keys.length > 0 && (
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>Hosts each key has gone to in this project</Text>
+            {keys.map(([key, hosts]) => (
+              <Text>
+                <Text color="yellow">{key}</Text>
+                <Text dimColor>{` ${hosts.join(', ')}`}</Text>
+              </Text>
+            ))}
+          </Box>
+        )}
+      </Box>
+    )
+  })
+}
