@@ -58,7 +58,7 @@ export function register(on, options) {
     // The box needs a person to paste into, so a headless run gets no request_secret tool
     if (e.isInteractive !== false) {
       await registerBox($)
-      await $.command.register({ name: 'secrets', description: 'secret-box: /secrets ledger shows every tool call that used a secret' })
+      await registerLedgerCommand($)
     }
     await learnDotenv($, ['.env'])
     await loadLedger($)
@@ -70,6 +70,7 @@ export function register(on, options) {
   // comes now. A -p run never attaches. A name registered again is replaced.
   on('session.attach', async ($, e, next) => {
     await registerBox($)
+    await registerLedgerCommand($)
     return next(e)
   })
 
@@ -229,6 +230,14 @@ export function isNotFound(err) {
   return /ENOENT|not found/i.test(String((err && err.message) || err))
 }
 
+
+// /secrets ledger, where someone can type it: an interactive session, or a
+// surface that attached to a headless one. A name registered again is replaced.
+async function registerLedgerCommand($) {
+  try {
+    await $.command.register({ name: 'secrets', description: 'secret-box: /secrets ledger shows every tool call that used a secret' })
+  } catch {}
+}
 
 // The request_secret tool: what Claude reads about it
 async function registerBox($) {

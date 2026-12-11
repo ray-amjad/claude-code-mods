@@ -80,9 +80,34 @@ export function targetOf(e) {
 // The secret-named .env variables a shell command reads by name: $NAME,
 // ${NAME}, or PowerShell's $env:NAME. A command that loads .env and uses
 // "$STRIPE_SECRET_KEY" hands the key over as surely as a placeholder does.
+// The command with its literal text blanked: single-quoted strings (outside
+// double quotes) and an escaped $ (\$ in bash, `$ in PowerShell) print a name,
+// they don't expand it. So echo '$STRIPE_SECRET_KEY' is no use of the key.
+export function expandable(command, isPowerShell) {
+  const escape = isPowerShell ? '`' : '\\'
+  let out = ''
+  let inDouble = false
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]
+    if (c === escape) { i++; out += '  '; continue }
+    if (c === '"') { inDouble = !inDouble; out += c; continue }
+    if (c === "'" && !inDouble) {
+      let end = command.indexOf("'", i + 1)
+      // PowerShell doubles a quote inside a single-quoted string: 'it''s'
+      while (isPowerShell && end >= 0 && command[end + 1] === "'") end = command.indexOf("'", end + 2)
+      if (end < 0) end = command.length - 1
+      out += ' '.repeat(end - i + 1)
+      i = end
+      continue
+    }
+    out += c
+  }
+  return out
+}
+
 export function envRefs(e, known) {
   if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return []
-  const command = typeof e.command === 'string' ? e.command : ''
+  const command = expandable(typeof e.command === 'string' ? e.command : '', e.tool === 'PowerShell')
   const out = []
   for (const m of command.matchAll(/\$(?:env:)?\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
     if (known.has(m[1]) && !out.includes(m[1])) out.push(m[1])
@@ -144,8 +169,18 @@ export async function loadLedger($) {
 
 // Adds this session's new entries and hosts to the store: a compare-and-set,
 // tried a few times, since parallel sessions in one project share the ledger
-export async function saveLedger($) {
+// One save at a time: a second turn's end waits for the first
+let saving = Promise.resolve()
+export function saveLedger($) {
+  saving = saving.then(() => saveOnce($)).catch(() => undefined)
+  return saving
+}
+
+async function saveOnce($) {
   if (state.unsaved.length === 0) return
+  // The entries this save carries. A use recorded while it is in flight (a
+  // subagent's call) joins state.unsaved after them and waits for the next save.
+  const batch = state.unsaved.slice()
   const root = await projectRoot($)
   for (let tries = 0; tries < 4; tries++) {
     const stored = await readStore($, root)
@@ -153,13 +188,38 @@ export async function saveLedger($) {
     for (const [key, hosts] of Object.entries(state.known)) {
       if (!key.startsWith('[REDACTED-')) known[key] = [...new Set([...(known[key] || []), ...hosts])].slice(-MAX_HOSTS)
     }
-    const value = { known, entries: [...stored.entries, ...state.unsaved].slice(-MAX_ENTRIES) }
+    const value = { known, entries: [...stored.entries, ...batch].slice(-MAX_ENTRIES) }
     const r = await $.store.set(storeKey(root), value, { ifVersion: stored.version })
     if (!r || r.isSet !== false) {
-      state.unsaved = []
+      state.unsaved = state.unsaved.filter(entry => !batch.includes(entry))
       return
     }
   }
+}
+
+// /clear (and /resume, /branch, a rewind) swaps the conversation and raises no
+// session.start: save what the old one used, then start the list over for the
+// new one (a resumed session gets its own entries back from the store). The
+// hosts each key has gone to belong to the project, so they stay. Runs from
+// session.load and, in case the id changed without it, at a turn's end and
+// when the pane draws.
+async function switchSession($, loaded) {
+  try {
+    const id = loaded || (await $.session.id().catch(() => ''))
+    if (!id || id === state.session) return
+    if (!state.session) {
+      // The id was not known yet (no session.start seen): it is this session
+      state.session = id
+      for (const entry of state.entries) if (!entry.session) entry.session = id
+      return
+    }
+    await saveLedger($)
+    const stored = await readStore($, await projectRoot($))
+    state.session = id
+    state.entries = stored.entries.filter(entry => entry.session === id)
+    state.unsaved = []
+    $.ui.invalidate('ui.render')
+  } catch {}
 }
 
 export function registerLedgerPane(on) {
@@ -170,14 +230,23 @@ export function registerLedgerPane(on) {
     return { text: 'Secret ledger opened.' }
   })
 
+  on('session.load', async ($, e, next) => {
+    await saveLedger($)
+    const r = await next(e)
+    await switchSession($, r && r.id)
+    return r
+  })
+
   // The store write waits for the turn's end, off the tool call's path
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     await saveLedger($).catch(() => undefined)
+    await switchSession($)
     return r
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    await switchSession($)
     const { Box, Text } = $.ui.resolve(e)
     const mine = state.entries
     const flagged = mine.filter(entry => entry.newHosts.length)
