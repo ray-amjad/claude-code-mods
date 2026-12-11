@@ -65,12 +65,27 @@ test('a key in Bash output comes back as a placeholder', async ($, on) => {
   expect(String(r.result)).toMatch(TAG)
 })
 
-test('a placeholder becomes the real value inside Bash', async ($, on) => {
-  const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
-  const tag = await placeholderFor($)
-  await call($, { tool: 'Bash', command: `curl -H "x-api-key: ${tag}" https://api.example.org` })
-  expect(String(seen.at(-1).command)).toContain(KEY)
-})
+const localInputs: Record<string, (tag: string) => Record<string, unknown>> = {
+  Bash: (tag) => ({ command: `curl -H "x-api-key: ${tag}" https://api.example.org` }),
+  PowerShell: (tag) => ({ command: `Invoke-RestMethod -Headers @{ 'x-api-key' = '${tag}' } https://api.example.org` }),
+  Glob: (tag) => ({ pattern: `**/${tag}*` }),
+  Grep: (tag) => ({ pattern: tag }),
+  Read: (tag) => ({ file_path: `/tmp/${tag}.txt` }),
+  Write: (tag) => ({ file_path: '/tmp/x', content: `KEY=${tag}` }),
+  Edit: (tag) => ({ file_path: '/tmp/x', old_string: 'KEY=', new_string: `KEY=${tag}` }),
+  MultiEdit: (tag) => ({ file_path: '/tmp/x', edits: [{ old_string: 'KEY=', new_string: `KEY=${tag}` }] }),
+  NotebookEdit: (tag) => ({ notebook_path: '/tmp/x.ipynb', new_source: `KEY = '${tag}'` }),
+}
+
+for (const [tool, input] of Object.entries(localInputs)) {
+  test(`a placeholder becomes the real value inside ${tool}`, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+    const tag = await placeholderFor($)
+    await call($, { tool, ...input(tag) })
+    expect(JSON.stringify(seen.at(-1))).toContain(KEY)
+    expect(JSON.stringify(seen.at(-1))).not.toContain(tag)
+  })
+}
 
 test('PowerShell gets the real value, but not in a commit', async ($, on) => {
   const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
