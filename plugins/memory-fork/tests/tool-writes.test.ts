@@ -87,7 +87,7 @@ function memoryFs(on: any, files: Record<string, string>) {
   return { disk, change, text: (name: string) => disk.get(`${DIR}/${name}`)?.text }
 }
 
-type Writer = (n: number, fs: ReturnType<typeof memoryFs>) => { isAnswered: true; text: string; content?: object[] }
+type Writer = (n: number, fs: ReturnType<typeof memoryFs>) => object
 
 // One turn end: Haiku says UPDATE, the side question on the cached
 // conversation answers `notes` (or is refused), and the writer answers `writer(n)`.
@@ -204,4 +204,37 @@ test('a CAS conflict asks the writer again from the files as they stand, without
   expect(t.asks.map(a => a.kind)).toEqual(['judge', 'from', 'writer', 'writer'])
   expect(t.asks[3]!.e.prompt).toContain('rewritten by another session')
   expect(t.fs.disk.has(`${DIR}/uses-npm.md`)).toBe(false)
+})
+
+test('a batch with any refused call writes nothing: no index line for a file never saved', async ($, on) => {
+  const t = await turn($, on, { 'MEMORY.md': '' }, () => ({
+    isAnswered: true,
+    text: '',
+    content: [
+      use('save_memory', { file: 'MEMORY.md', content: Array.from({ length: 12 }, (_, i) => `- [M${i}](m${i}.md)`).join('\n') + '\n', why: 'index first' }),
+      ...Array.from({ length: 12 }, (_, i) => use('save_memory', { file: `m${i}.md`, content: `fact ${i}`, why: 'new' })),
+    ],
+  }))
+  // 13 calls: the 13th (m11.md) is over the cap, so MEMORY.md and m0..m10 are not written either
+  expect([...t.fs.disk.keys()]).toEqual([`${DIR}/MEMORY.md`])
+  expect(t.fs.text('MEMORY.md')).toBe('')
+  const pane = await t.pane()
+  expect(pane).toContain('1 tool call was refused, so nothing was written')
+  expect(pane).toContain('refused: over 12 calls')
+  expect(pane).toContain('skipped: batch had a refused call')
+})
+
+test('a writer request the provider refuses (api-error) falls back to the JSON draft', async ($, on) => {
+  const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const t = await turn($, on, { 'MEMORY.md': '' }, () => ({ isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage }))
+  expect(t.forks.length).toBe(1)
+  expect(t.forks[0]).toContain('Reply with only a JSON object')
+  expect(await t.pane()).toContain('JSON draft (no tools)')
+})
+
+test('an aborted writer call stops the run: no JSON draft after the turn was interrupted', async ($, on) => {
+  const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const t = await turn($, on, { 'MEMORY.md': '' }, () => ({ isAnswered: false, reason: 'aborted', usage }))
+  expect(t.forks.length).toBe(0)
+  expect(await t.pane()).toContain('failed: writer: aborted')
 })

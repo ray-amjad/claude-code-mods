@@ -7,7 +7,8 @@ export type Call = {
   why: string
   // written / removed: on disk now. refused: the mod's checks turned it down (see note).
   // conflict: another session changed the file first. unchanged: same text as before.
-  outcome: 'written' | 'removed' | 'refused' | 'conflict' | 'unchanged'
+  // skipped: valid, but another call in the same batch was refused, so none was written.
+  outcome: 'written' | 'removed' | 'refused' | 'conflict' | 'unchanged' | 'skipped'
   note?: string
   added: number
   removed: number

@@ -421,9 +421,21 @@ async function classifyAndFork($: EngineInterface, id: string) {
     const before = attempt === 0 ? first : await readHeld($, dir)
     const reply = await askWriter($, model, notes.reply.text, texts(before))
     if (reply === 'unavailable') return writeFromJson($, id, dir, reason, first)
-    if (!reply.isAnswered) return setRun($, id, { status: 'failed', reason: `writer: ${reply.reason}`, via: 'tools' })
+    // A provider that refuses the tools (an api-error, say) gets the JSON draft instead.
+    // An abort is the turn's: nothing more runs.
+    if (!reply.isAnswered) {
+      if (reply.reason === 'aborted') return setRun($, id, { status: 'failed', reason: 'writer: aborted', via: 'tools' })
+      return writeFromJson($, id, dir, reason, first)
+    }
 
     const { asked, refused, ops } = readToolCalls(reply.content ?? [])
+    // One memory change is one batch: with any call refused, the rest could
+    // leave the folder half-changed (an index line for a file never saved),
+    // so nothing of it is written
+    if (refused.length > 0) {
+      const calls = [...asked.map((one): Call => ({ tool: one.tool, file: one.file, why: one.why, outcome: 'skipped', note: 'batch had a refused call', added: 0, removed: 0 })), ...refused]
+      return setRun($, id, { status: 'failed', via: 'tools', calls, reason: `${refused.length} tool call${refused.length === 1 ? ' was' : 's were'} refused, so nothing was written` })
+    }
     const isDone = (await applyOps($, dir, ops, before)) === 'done'
     const after = await readMemory($, dir)
     const calls = callOutcomes(asked, refused, texts(before), after, !isDone)
@@ -458,7 +470,7 @@ async function writeFromJson($: EngineInterface, id: string, dir: string, reason
 
 export const callLabel = (call: Pick<Call, 'tool' | 'file'>) => `${call.tool}(${call.file})`
 
-const outcomeColour = { written: 'green', removed: 'red', refused: 'red', conflict: 'yellow', unchanged: undefined } as const
+const outcomeColour = { written: 'green', removed: 'red', refused: 'red', conflict: 'yellow', unchanged: undefined, skipped: 'yellow' } as const
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {

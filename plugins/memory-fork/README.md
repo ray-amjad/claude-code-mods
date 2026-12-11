@@ -13,7 +13,7 @@ After every turn:
 1. **Haiku judges the turn.** It reads the last exchange and your `MEMORY.md` index and answers `SKIP` or `UPDATE: <what to save>`.
 2. **A side question drafts notes.** `$.model.complete({ from: {} })` sends one question after the main conversation's last request, so the API serves the whole conversation from the prompt cache. It runs no tools. It gets the current memory files and says in plain words what should change, and why.
 3. **A writer turns the notes into tool calls.** A small Haiku call gets the notes, the memory files and two tools, `save_memory({file, content, why})` and `delete_memory({file, why})`. Nothing runs those tools: the mod reads the `tool_use` blocks from the reply's `content`.
-4. **The mod checks each call and writes it.** A call is refused unless its `file` is a bare `*.md` name (so the path stays inside the project's memory folder), a save has string content under 20,000 characters, and it is one of the first 12 calls. `MEMORY.md` is never deleted. The rest are written with `$.fs.write` and removed with `$.fs.remove`.
+4. **The mod checks each call and writes it.** A call is refused unless its `file` is a bare `*.md` name (so the path stays inside the project's memory folder), a save has string content under 20,000 characters, and it is one of the first 12 calls. `MEMORY.md` is never deleted. The calls are one batch: if any of them is refused, none is written (so the index never gets a line for a file that was not saved), and the pane shows the refused call and the rest as skipped. Otherwise they are written with `$.fs.write` and removed with `$.fs.remove`.
 
 ### Why two calls, not one
 
@@ -24,7 +24,7 @@ The two-call design keeps both: the side question reads the conversation from th
 ### When the new API is not there
 
 - **`from` refused** (after a compaction, on a host that holds no request, or before 2.1.341): the notes come from `$.model.fork`, as in 0.4.
-- **The writer answers without `content`** (an engine that takes no tools) or the call is refused: the fork drafts the whole change as one JSON reply, as in 0.4, and the mod parses it.
+- **The writer answers without `content`** (an engine that takes no tools), the call is refused, or the provider answers it with an error (one that does not take tools): the fork drafts the whole change as one JSON reply, as in 0.4, and the mod parses it. An interrupted turn stops the run instead.
 
 Both fall back quietly. The pane says which way each run went.
 
