@@ -1,10 +1,10 @@
 {
   "name": "memory-fork",
-  "version": "0.4.0",
-  "description": "After each turn Haiku decides whether memory needs a change; a tool-less fork of the session drafts it and the mod writes it, with a band and a pane showing what changed",
+  "version": "0.5.0",
+  "description": "After each turn Haiku decides whether memory needs a change; a side question on the cached session drafts it as save_memory / delete_memory tool calls, and the mod checks and writes each one, with a band and a pane showing what changed",
   "author": { "name": "Ray Amjad", "url": "https://github.com/ray-amjad" },
   "repository": "https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/memory-fork",
   "license": "MIT",
   "types": "./types/index.d.ts",
-  "engines": { "claude-code": ">=2.1.333" }
+  "engines": { "claude-code": ">=2.1.341" }
 }

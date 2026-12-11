@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, FsEntry, Register, SessionMessage } from 'claude-code'
 
-import type { Change, Run } from '../types'
+import type { Call, Change, Run } from '../types'
 
 const PANE = 'memory-fork'
 const runs = atom({ plugin: 'memory-fork', key: 'runs' } as const, [])
@@ -44,6 +44,155 @@ export const parseOps = (text: string) => {
       (one): one is { name: string; content: string } => isMemoryFile(one.name) && typeof one.content === 'string',
     ),
     delete: (json.delete ?? []).filter(isMemoryFile).filter(name => name !== 'MEMORY.md'),
+  }
+}
+
+// ---- Tool-shaped writes (Claude Code 2.1.341+) ----
+//
+// `from` reads the main conversation from its prompt cache but takes no tools,
+// so the draft is two calls: a side question on the cached conversation says in
+// plain words what should change (notes), then a small call that offers the
+// writer tools turns the notes into save_memory / delete_memory calls. Nothing
+// runs those calls: the mod reads them from `result.content`, checks each one,
+// and writes it itself.
+
+const MAX_CALLS = 12
+const MAX_CONTENT = 20000 // characters per memory file
+const MAX_WHY = 200
+
+export const TOOLS = [
+  {
+    name: 'save_memory',
+    description:
+      'Create or replace one memory file with its whole new content. Use it for MEMORY.md too, whenever the index changes: send the whole index.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: 'Bare file name in the memory folder, like "prefers-bun.md". No folders.' },
+        content: { type: 'string', description: 'The whole new file: frontmatter and body.' },
+        why: { type: 'string', description: 'One short line: why this memory changes.' },
+      },
+      required: ['file', 'content', 'why'],
+    },
+  },
+  {
+    name: 'delete_memory',
+    description: 'Delete one memory file the conversation proved wrong or stale. MEMORY.md cannot be deleted; save it without the line instead.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: 'Bare file name in the memory folder.' },
+        why: { type: 'string', description: 'One short line: why it goes.' },
+      },
+      required: ['file', 'why'],
+    },
+  },
+] as const
+
+const WRITER = `You keep a coding assistant's auto-memory folder: one fact per file, each with frontmatter
+---
+name: <kebab-case-slug>
+description: <one line, used to decide relevance later>
+metadata:
+  type: user | feedback | project | reference
+---
+then the fact (for feedback and project, add **Why:** and **How to apply:** lines).
+MEMORY.md is the index: one line per memory, "- [Title](file.md) — hook", no frontmatter.
+
+Apply the notes you are given with the tools: save_memory for each file to create or replace (whole content), delete_memory for a file to remove. Update an existing file rather than add a duplicate. Keep MEMORY.md in step: save it whenever a memory is added, renamed or deleted. If the notes say nothing should change, call no tool and reply "nothing".`
+
+const notesPrompt = (reason: string, files: Map<string, string>) => `[memory-fork] This message is from the memory-fork plugin, not the user. Do not use tools; answer in text only.
+
+A classifier flagged the latest turn of this conversation for memory: ${reason}
+
+The current memory files:
+
+${[...files].map(([name, text]) => `<file name="${name}">\n${text}\n</file>`).join('\n\n') || '(none)'}
+
+In plain words, say what should change: for each memory to save, update or delete, its file name and the facts to keep, with the context a future session needs (who, why, how to apply). Under 200 words. If nothing is worth saving, reply NOTHING.`
+
+const writerInput = (notes: string, files: Map<string, string>) =>
+  `<notes>\n${notes}\n</notes>\n\n<memory_folder>\n${[...files].map(([name, text]) => `<file name="${name}">\n${text}\n</file>`).join('\n') || '(empty)'}\n</memory_folder>`
+
+type Asked = { tool: Call['tool']; file: string; why: string; content?: string }
+
+// The tool calls in a reply's content, each checked: a bare *.md name (so the
+// path stays inside the memory folder), content that is a string under the cap,
+// MEMORY.md never deleted, at most MAX_CALLS. A refused call is kept with its
+// note, so the pane can show it, and never reaches the disk.
+export const readToolCalls = (content: readonly { type: string; [k: string]: unknown }[]) => {
+  const asked: Asked[] = []
+  const refused: Call[] = []
+  for (const block of content) {
+    if (block.type !== 'tool_use') continue
+    const input = (block.input ?? {}) as { file?: unknown; content?: unknown; why?: unknown }
+    const tool = block.name === 'delete_memory' ? 'delete_memory' : 'save_memory'
+    const file = typeof input.file === 'string' ? input.file : String(input.file ?? '')
+    const why = (typeof input.why === 'string' ? input.why : '').slice(0, MAX_WHY)
+    const refuse = (note: string) => refused.push({ tool, file, why, outcome: 'refused', note, added: 0, removed: 0 })
+    if (block.name !== 'save_memory' && block.name !== 'delete_memory') refuse(`unknown tool ${String(block.name)}`)
+    else if (asked.length >= MAX_CALLS) refuse(`over ${MAX_CALLS} calls`)
+    else if (!isMemoryFile(file)) refuse('not a bare .md name in the memory folder')
+    else if (tool === 'delete_memory' && file === 'MEMORY.md') refuse('MEMORY.md is never deleted')
+    else if (tool === 'save_memory' && typeof input.content !== 'string') refuse('no content')
+    else if (tool === 'save_memory' && (input.content as string).length > MAX_CONTENT) refuse(`over ${MAX_CONTENT} characters`)
+    else asked.push({ tool, file, why, ...(tool === 'save_memory' ? { content: input.content as string } : {}) })
+  }
+  // The last call on a file wins, as the writer would expect from running them in order
+  const last = new Map(asked.map(one => [one.file, one]))
+  const ops = {
+    write: [...last.values()].filter(one => one.tool === 'save_memory').map(one => ({ name: one.file, content: one.content! })),
+    delete: [...last.values()].filter(one => one.tool === 'delete_memory').map(one => one.file),
+  }
+  return { asked, refused, ops }
+}
+
+// Each asked call with what happened to it, read off the folder before and after
+const callOutcomes = (asked: Asked[], refused: Call[], before: Snapshot, after: Snapshot, isConflict: boolean): Call[] => [
+  ...asked.map((one): Call => {
+    const old = before.get(one.file)
+    const now = after.get(one.file)
+    const counts = lineDiff(old ?? '', now ?? '')
+    const base = { tool: one.tool, file: one.file, why: one.why }
+    if (one.tool === 'delete_memory') {
+      if (now === undefined) return { ...base, outcome: old === undefined ? 'unchanged' : 'removed', ...counts }
+      return { ...base, outcome: isConflict ? 'conflict' : 'unchanged', added: 0, removed: 0 }
+    }
+    if (now === one.content && old === one.content) return { ...base, outcome: 'unchanged', added: 0, removed: 0 }
+    if (now === one.content || (one.file === 'MEMORY.md' && now !== old)) return { ...base, outcome: 'written', ...counts }
+    return { ...base, outcome: isConflict ? 'conflict' : 'unchanged', added: 0, removed: 0 }
+  }),
+  ...refused,
+]
+
+// Notes on the cached conversation. `from` is refused after a compaction, on a
+// host that holds no request, or before 2.1.341: then $.model.fork drafts them.
+const draftNotes = async ($: EngineInterface, prompt: string) => {
+  try {
+    const reply = await $.model.complete({ from: {}, prompt, maxTokens: 800 })
+    if (reply.isAnswered) return { reply, via: 'from' as const }
+  } catch {
+    // refused: fall back quietly
+  }
+  return { reply: await $.model.fork({ prompt }), via: 'fork' as const }
+}
+
+// The writer call. 'unavailable' when the engine takes no tools (it rejects, or
+// answers without `content`): the caller then drafts JSON the old way.
+const askWriter = async ($: EngineInterface, model: string, notes: string, files: Snapshot) => {
+  try {
+    const reply = await $.model.complete({
+      model,
+      system: WRITER,
+      prompt: writerInput(notes, files),
+      tools: TOOLS,
+      maxTokens: 8000,
+      timeoutMs: 90000,
+    })
+    if (reply.isAnswered && !Array.isArray(reply.content)) return 'unavailable' as const
+    return reply
+  } catch {
+    return 'unavailable' as const
   }
 }
 
@@ -260,8 +409,47 @@ async function classifyAndFork($: EngineInterface, id: string) {
   const reason = line.replace(/^UPDATE:?\s*/, '')
   await setRun($, id, { status: 'forking', reason })
   const first = await readHeld($, dir)
-  // Another session can change a memory file while the fork drafts. Then the
-  // fork drafts again from the files as they stand, once.
+
+  const notes = await draftNotes($, notesPrompt(reason, texts(first)))
+  if (!notes.reply.isAnswered) return setRun($, id, { status: 'failed', reason: `notes: ${notes.reply.reason}` })
+  await setRun($, id, { notesVia: notes.via })
+  const model = (await $.env.get('MEMORY_FORK_WRITER_MODEL')) || 'haiku'
+
+  // Another session can change a memory file while the writer drafts. Then the
+  // writer drafts again from the files as they stand, once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = attempt === 0 ? first : await readHeld($, dir)
+    const reply = await askWriter($, model, notes.reply.text, texts(before))
+    if (reply === 'unavailable') return writeFromJson($, id, dir, reason, first)
+    // A provider that refuses the tools (an api-error, say) gets the JSON draft instead.
+    // An abort is the turn's: nothing more runs.
+    if (!reply.isAnswered) {
+      if (reply.reason === 'aborted') return setRun($, id, { status: 'failed', reason: 'writer: aborted', via: 'tools' })
+      return writeFromJson($, id, dir, reason, first)
+    }
+
+    const { asked, refused, ops } = readToolCalls(reply.content ?? [])
+    // One memory change is one batch: with any call refused, the rest could
+    // leave the folder half-changed (an index line for a file never saved),
+    // so nothing of it is written
+    if (refused.length > 0) {
+      const calls = [...asked.map((one): Call => ({ tool: one.tool, file: one.file, why: one.why, outcome: 'skipped', note: 'batch had a refused call', added: 0, removed: 0 })), ...refused]
+      return setRun($, id, { status: 'failed', via: 'tools', calls, reason: `${refused.length} tool call${refused.length === 1 ? ' was' : 's were'} refused, so nothing was written` })
+    }
+    const isDone = (await applyOps($, dir, ops, before)) === 'done'
+    const after = await readMemory($, dir)
+    const calls = callOutcomes(asked, refused, texts(before), after, !isDone)
+    if (isDone) return setRun($, id, { status: 'done', via: 'tools', calls, changes: diff(texts(first), after) })
+    if (attempt === 1) {
+      return setRun($, id, { status: 'failed', via: 'tools', calls, reason: 'another session kept changing memory; try next turn', changes: diff(texts(first), after) })
+    }
+  }
+}
+
+// Before 2.1.341, or where the engine takes no tools: the fork drafts the whole
+// change as one JSON reply, as memory-fork 0.4 did.
+async function writeFromJson($: EngineInterface, id: string, dir: string, reason: string, first: Map<string, Held>) {
+  await setRun($, id, { via: 'json' })
   for (let attempt = 0; attempt < 2; attempt++) {
     const before = attempt === 0 ? first : await readHeld($, dir)
     const reply = await $.model.fork({ prompt: writerPrompt(reason, texts(before)) })
@@ -279,6 +467,10 @@ async function classifyAndFork($: EngineInterface, id: string) {
   }
   await setRun($, id, { status: 'failed', reason: 'another session kept changing memory; try next turn', changes: diff(texts(first), await readMemory($, dir)) })
 }
+
+export const callLabel = (call: Pick<Call, 'tool' | 'file'>) => `${call.tool}(${call.file})`
+
+const outcomeColour = { written: 'green', removed: 'red', refused: 'red', conflict: 'yellow', unchanged: undefined, skipped: 'yellow' } as const
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -350,7 +542,10 @@ export const register: Register = on => {
       below = await next({ ...e, props: { ...e.props, maxRows: Math.max(0, e.props.maxRows - 1) } })
     } catch {}
     const { Box, Button, Text } = $.ui.resolve(e)
-    const files = latest.changes.map(change => change.name).join(', ')
+    // A tools run names each write by the call it came from: save_memory(prefers-bun.md)
+    const files = latest.calls
+      ? latest.calls.filter(call => call.outcome === 'written' || call.outcome === 'removed').map(callLabel).join(', ')
+      : latest.changes.map(change => change.name).join(', ')
     const sum = totals(latest.changes)
 
     const band = (
@@ -410,11 +605,33 @@ export const register: Register = on => {
                 {run.status === 'classifying' && 'Haiku is checking the turn…'}
                 {run.status === 'skipped' && 'nothing to remember'}
                 {run.status === 'forking' && `fork writing: ${run.reason}`}
+                {run.status === 'done' && run.calls && `${run.calls.length} tool call${run.calls.length === 1 ? '' : 's'}`}
                 {run.status === 'done' &&
+                  !run.calls &&
                   (run.changes.length === 0 ? 'fork changed nothing' : `${run.changes.length} file${run.changes.length === 1 ? '' : 's'} changed`)}
                 {run.status === 'failed' && `failed: ${run.reason}`}
+                {run.notesVia && <Text dimColor>{`  · notes ${run.notesVia === 'from' ? 'from the cached conversation' : 'from a fork'}`}</Text>}
+                {run.via === 'json' && <Text dimColor>  · JSON draft (no tools)</Text>}
               </Text>
-              {run.changes.map(change => (
+              {run.calls?.map(call => (
+                <Box flexDirection="column">
+                  <Box>
+                    <Text color={outcomeColour[call.outcome]}>
+                      {'  '}
+                      {callLabel(call)}
+                      {'  '}
+                    </Text>
+                    {(call.outcome === 'written' || call.outcome === 'removed') && <Text color="green">+{call.added}</Text>}
+                    {(call.outcome === 'written' || call.outcome === 'removed') && <Text> </Text>}
+                    {(call.outcome === 'written' || call.outcome === 'removed') && <Text color="red">−{call.removed}</Text>}
+                    {call.outcome !== 'written' && call.outcome !== 'removed' && (
+                      <Text color={outcomeColour[call.outcome]}>{call.outcome}{call.note ? `: ${call.note}` : ''}</Text>
+                    )}
+                  </Box>
+                  {call.why !== '' && <Text dimColor>{`      why: ${call.why}`}</Text>}
+                </Box>
+              ))}
+              {!run.calls && run.changes.map(change => (
                 <Box>
                   <Text color={colour[change.kind]}>
                     {'  '}
