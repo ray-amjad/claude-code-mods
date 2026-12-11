@@ -156,8 +156,9 @@ async function runPreviews($, node) {
     node.previews[i] = results[n]
     if (results[n].status === 'failed') $.ui.log('decision-tree: preview of ' + options[i].label + ' failed: ' + results[n].reason)
   })
-  // Every one refused or failed (an older Claude Code, a compaction): drop them, as before
-  if (results.every(r => r.status === 'failed')) {
+  // Every one refused or failed (an older Claude Code, a compaction), and none from an
+  // earlier batch stands: drop them, as before. A failed retry keeps the ones that worked.
+  if (node.previews.every(p => !p || p.status === 'failed')) {
     node.previews = undefined
     node.previewsOff = results[0].reason
     $.ui.log('decision-tree: previews unavailable: ' + results[0].reason)

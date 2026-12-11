@@ -72,7 +72,7 @@ async function turn($: any, on: any, labels: string[], refuse = false, { fail = 
     if (refuse) throw new Error('from refused')
     const label = e.prompt.match(/"([^"]+)"/)[1]
     if (fail.includes(label)) {
-      fail = fail.filter(l => l !== label)
+      fail = fail.filter((l, n) => n !== fail.indexOf(label))
       return { value: { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: USAGE } } as never
     }
     return { value: { isAnswered: true, text: 'Risk for ' + e.prompt.match(/"([^"]+)"/)[1], usage: USAGE } } as never
@@ -136,4 +136,15 @@ test('a failed preview is tried again by /explain preview, and only that one', a
 
   expect(sides.length).toBe(4)
   expect(sides[3].prompt).toContain('"SQLite"')
+})
+
+test('a retry that fails again keeps the previews that worked', async ($, on) => {
+  const { sides } = await turn($, on, ['A JSON file', 'SQLite', 'Postgres'], false, { fail: ['SQLite', 'SQLite'] })
+  await $.command.run({ command: 'explain', args: 'preview' } as never)
+  expect(sides.length).toBe(4)
+  // A and C still stand, so the failed B is still offered for another try
+  await $.command.run({ command: 'explain', args: 'preview' } as never)
+
+  expect(sides.length).toBe(5)
+  expect(sides[4].prompt).toContain('"SQLite"')
 })
