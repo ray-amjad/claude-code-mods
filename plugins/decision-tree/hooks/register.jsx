@@ -13,6 +13,42 @@ const SHAPE = '{"question": "the question in one plain line", ' +
   '"leadsTo": "what happens next if I pick it", "pros": ["short"], "cons": ["short"]}], ' +
   '"recommendation": {"label": "the label of one option", "why": "one sentence"}}'
 
+// At most this many preview side questions per question (A to H)
+const MAX_PREVIEWS = 8
+// Questions with at most this many options get previews without asking (previewMax setting)
+let previewMax = 4
+
+// The side question each option's preview asks the main conversation
+export function previewPrompt(option) {
+  return 'Side question. Do not use tools, and do not answer the question you asked me. ' +
+    'If we pick "' + option.label + '"' + (option.detail ? ' (' + option.detail + ')' : '') +
+    ', what breaks first, or what is the main risk? Answer in at most 2 short lines of plain text, ' +
+    'no preamble, no list markers, no em or en dashes.'
+}
+
+// One preview per option, in parallel. Each is { status: 'ready', text, usage } or
+// { status: 'failed', reason }: a refused `from` (it rejects) or a reply without text.
+export async function previewRisks($, options) {
+  return Promise.all(options.map(async option => {
+    try {
+      const r = await $.model.complete({ from: {}, prompt: previewPrompt(option), maxTokens: 160, timeoutMs: 60000 })
+      if (!r.isAnswered || !r.text.trim()) return { status: 'failed', reason: r.isAnswered ? 'empty-reply' : r.reason }
+      return { status: 'ready', text: r.text.trim().split('\n').filter(l => l.trim()).slice(0, 2).join('\n'), usage: r.usage }
+    } catch (err) {
+      return { status: 'failed', reason: String(err && err.message || err) }
+    }
+  }))
+}
+
+// A short note of what a call cost: "18.4k in, 97% cached · 52 out"
+export function tokenNote(usage) {
+  if (!usage) return ''
+  const read = usage.cache_read_input_tokens || 0
+  const input = (usage.input_tokens || 0) + read + (usage.cache_creation_input_tokens || 0)
+  const k = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n))
+  return k(input) + ' in' + (input ? ', ' + Math.round((100 * read) / input) + '% cached' : '') + ' · ' + k(usage.output_tokens || 0) + ' out'
+}
+
 // The tree for the latest question. A node is { sid, msgId, answer, status, data, children }:
 // sid and msgId say which session, cut at which message, a branch below it forks from
 let root = null
@@ -75,6 +111,35 @@ async function explainRoot($, answer) {
   settle(node, r.isAnswered ? r.text : '', r.isAnswered ? 'the fork did not return JSON' : r.reason)
   if (root !== node) return
   $.ui.invalidate('ui.render')
+  // A few options: preview each one's main risk straight away. More: only when asked.
+  if (node.status === 'ready' && node.data.options.length && node.data.options.length <= previewMax) {
+    await runPreviews($, node)
+  }
+}
+
+// Cheap previews: for each option, one side question on the main conversation's cached
+// prefix ($.model.complete with from), all in parallel. No tools, a 2-line answer each.
+// Only the root question has them: a branch's options live in a forked session.
+async function runPreviews($, node) {
+  if (node !== root || !node.data || node.previewing) return
+  const options = node.data.options
+  const todo = options.map((o, i) => i).filter(i => !(node.previews || [])[i]).slice(0, MAX_PREVIEWS)
+  if (!todo.length) return
+  node.previews = node.previews || []
+  node.previewing = true
+  for (const i of todo) node.previews[i] = { status: 'running' }
+  $.ui.invalidate('ui.render')
+  const results = await previewRisks($, todo.map(i => options[i]))
+  node.previewing = false
+  if (root !== node) return
+  todo.forEach((i, n) => { node.previews[i] = results[n] })
+  // Every one refused or failed (an older Claude Code, a compaction): drop them, as before
+  if (results.every(r => r.status === 'failed')) {
+    node.previews = undefined
+    node.previewsOff = results[0].reason
+    $.ui.log('decision-tree: previews unavailable: ' + results[0].reason)
+  }
+  $.ui.invalidate('ui.render')
 }
 
 // Explore from a command or the pane: a failure is logged, never left unhandled
@@ -89,7 +154,11 @@ async function explore($, i, own) {
   if (own && node && node.data && node.data.options) {
     const options = node.data.options
     i = options.findIndex(o => o.label.toLowerCase() === own.toLowerCase())
-    if (i < 0) i = options.push({ label: own, mine: true }) - 1
+    if (i < 0) {
+      i = options.push({ label: own, mine: true }) - 1
+      // Your own answer to the top question gets its preview too, once the others have theirs
+      if (node === root && node.previews) runPreviews($, node).catch(err => $.ui.log('preview failed: ' + err))
+    }
   }
   const option = node && node.data && node.data.options && node.data.options[i]
   if (!option) return $.ui.toast(i < 0 ? 'decision-tree: no question here to add an answer to' : 'decision-tree: no option ' + letter(i) + ' here')
@@ -251,6 +320,24 @@ async function openPane($, asked) {
   if (!opened.isPlaced) $.ui.toast('decision-tree: run /explain to see the pane')
 }
 
+// One option's preview line in the pane: waiting, the risk with its cost, or nothing
+function previewOf(p, i) {
+  if (!p || p.status === 'failed') return null
+  if (p.status === 'running') return <Text key={'w' + i} dimColor>{'⚠ asking what breaks first...'}</Text>
+  return (
+    <Box key={'v' + i} flexDirection="column">
+      <Text color="yellow">{'⚠ ' + p.text}</Text>
+      {p.usage ? <Text dimColor>{'  preview · ' + tokenNote(p.usage)}</Text> : null}
+    </Box>
+  )
+}
+
+// The four token counts of several calls added up
+export function sumUsage(list) {
+  const keys = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
+  return Object.fromEntries(keys.map(k => [k, list.reduce((n, u) => n + ((u && u[k]) || 0), 0)]))
+}
+
 // The fork may wrap its JSON in prose or a fence; take the outermost braces
 function parseJson(text) {
   const start = text.indexOf('{')
@@ -264,13 +351,15 @@ function parseJson(text) {
 }
 
 export function register(on, options) {
+  const max = Number(options.previewMax)
+  if (options.previewMax !== undefined && options.previewMax !== '' && Number.isFinite(max)) previewMax = max
   on('session.start', async ($, e, next) => {
     headless = e.isInteractive === false
     if (headless) return next(e)
     await $.command.register({
       name: 'explain',
       description: 'Show the decision tree; A to H explores an option, other <answer> explores your own',
-      argumentHint: '[A-H | other <answer> | map | back | top | continue]',
+      argumentHint: '[A-H | other <answer> | preview | map | back | top | continue]',
       immediate: true,
     })
     return next(e)
@@ -307,6 +396,11 @@ export function register(on, options) {
     if (arg === 'back') path = path.slice(0, -1)
     else if (arg === 'top') path = []
     else if (arg === 'continue') await continueBranch($, nodeAt(path))
+    else if (arg === 'preview') {
+      path = []
+      const work = runPreviews($, root).catch(err => $.ui.log('preview failed: ' + err))
+      if (await waitAsked($)) await work
+    }
     else if (/^[a-h]$/.test(arg) || /^other\s+\S/.test(arg)) {
       const own = /^other\s/.test(arg) ? raw.replace(/^other\s+/i, '') : undefined
       const work = startExplore($, own ? -1 : indexOf(arg), own)
@@ -332,11 +426,15 @@ export function register(on, options) {
       crumbs.push(letter(i) + ' ' + walk.children[i].label)
       walk = walk.children[i]
     }
+    // Preview risks: the top question, ready, with an option that has no preview yet
+    const canPreview = !path.length && node.status === 'ready' && !node.previewing && !node.previewsOff &&
+      node.data.options.some((o, i) => !(node.previews || [])[i])
     const nav = (
       <Box gap={2} marginTop={1}>
         {path.length ? <Button key="back" label="Back" onPress={() => { path = path.slice(0, -1); $.ui.invalidate('ui.render') }} /> : null}
         {path.length > 1 ? <Button key="top" label="Top" onPress={() => { path = []; $.ui.invalidate('ui.render') }} /> : null}
         {node.sid && path.length ? <Button key="cont" label="Continue branch" onPress={() => continueBranch($, node)} /> : null}
+        {canPreview ? <Button key="prev" label="Preview risks" onPress={() => runPreviews($, root).catch(err => $.ui.log('preview failed: ' + err))} /> : null}
         <Button key="map" label="Map" onPress={() => { view = 'map'; $.ui.invalidate('ui.render') }} />
         <Button key="close" label="Close" onPress={() => $.ui.close({ id: PANE })} />
       </Box>
@@ -387,6 +485,9 @@ export function register(on, options) {
 
     const data = node.data
     const pick = (data.recommendation && data.recommendation.label) || ''
+    // Previews: only on the top question, one per option once they ran
+    const previews = path.length ? null : node.previews
+    const spent = (previews || []).filter(p => p && p.usage)
     return (
       <Box flexDirection="column" width={width}>
         <Text dimColor>{crumbs.join(' › ')}</Text>
@@ -417,6 +518,7 @@ export function register(on, options) {
                 {o.leadsTo ? <Text color="blue">{'→ ' + o.leadsTo}</Text> : null}
                 {(o.pros || []).map((p, j) => <Text key={'p' + j} color="green">{'+ ' + p}</Text>)}
                 {(o.cons || []).map((c, j) => <Text key={'c' + j} color="red">{'- ' + c}</Text>)}
+                {previewOf(previews && previews[i], i)}
                 <Button key={'x' + i} label={child ? (child.status === 'exploring' ? 'Exploring...' : 'Open branch ▸') : 'Explore ▸'}
                   onPress={() => startExplore($, i)} />
               </Box>
@@ -433,6 +535,7 @@ export function register(on, options) {
             </Box>
           </Box>
         ) : null}
+        {spent.length ? <Text dimColor>{'⚠ previews: ' + spent.length + ' side questions on the cached conversation · ' + tokenNote(sumUsage(spent.map(p => p.usage)))}</Text> : null}
         {pick ? <Text>{' '}</Text> : null}
         {pick ? <Text color="green">{'★ ' + pick + ': ' + data.recommendation.why}</Text> : null}
         {nav}
