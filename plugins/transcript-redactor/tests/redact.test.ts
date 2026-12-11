@@ -111,6 +111,17 @@ for (const [tool, command] of [
   ['Bash', (t: string) => `git --work-tree /x commit -m "rotate ${t}"`],
   ['Bash', (t: string) => `git --git-dir /x/.git --work-tree /x commit -m "rotate ${t}"`],
   ['Bash', (t: string) => `git --no-pager --git-dir=/x/.git --work-tree /x tag -a v1 -m "rotate ${t}"`],
+  // a -c value with a quoted part (user.name="Jane Doe"), and gh's flags before its subcommand
+  ['PowerShell', (t: string) => `git -c user.name="Jane Doe" commit -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git -c user.name='O''Brien Jr' -c core.editor="code --wait" tag -a v1 -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `gh -R me/repo pr create --body "${t}"`],
+  ['PowerShell', (t: string) => `gh.exe --repo me/repo issue comment 5 --body "${t}"`],
+  ['PowerShell', (t: string) => `gh -R=me/repo pr create --body "${t}"`],
+  ['Bash', (t: string) => `git -c user.name="Jane Doe" commit -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git -c user.name='Jane Doe' -C /x tag -a v1 -m "rotate ${t}"`],
+  ['Bash', (t: string) => `gh -R me/repo pr create --body "${t}"`],
+  ['Bash', (t: string) => `gh --repo me/repo issue comment 5 --body "${t}"`],
+  ['Bash', (t: string) => `gh -R=me/repo pr create --body "${t}"`],
 ] as [string, (t: string) => string][]) {
   test(`${tool}: ${command('TAG')} keeps the placeholder`, async ($, on) => {
     const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
@@ -129,6 +140,14 @@ for (const [tool, command] of [
   ['Bash', (t: string) => `git --no-pager log && node app.js ${t}`],
   ['Bash', (t: string) => `git status && node app.js ${t}`],
   ['Bash', (t: string) => `git --git-dir /x/.git log && node app.js ${t}`],
+  ['PowerShell', (t: string) => `git -c core.pager=less log; node app.js ${t}`],
+  ['PowerShell', (t: string) => `git -c user.name="Jane Doe" status; node app.js ${t}`],
+  ['PowerShell', (t: string) => `gh auth status; node app.js ${t}`],
+  ['PowerShell', (t: string) => `gh -R me/repo run list; node app.js ${t}`],
+  ['Bash', (t: string) => `git -c core.pager=less log && node app.js ${t}`],
+  ['Bash', (t: string) => `git -c user.name="Jane Doe" status && node app.js ${t}`],
+  ['Bash', (t: string) => `gh auth status && node app.js ${t}`],
+  ['Bash', (t: string) => `gh -R me/repo run list && node app.js ${t}`],
 ] as [string, (t: string) => string][]) {
   test(`${tool}: ${command('TAG')} gets the real value`, async ($, on) => {
     const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
