@@ -10,6 +10,10 @@
 //   4. Changing a diagram: Claude reads and changes the pane with the
 //      diagram_get and diagram_set tools, and the person can type a change
 //      into the pane itself.
+//   5. One map per subagent: while subagents run, the pane gets a tab for each
+//      ($.agent.list()), and every few of an agent's tool calls the agent itself
+//      draws its map ($.model.complete with `from: { agentId }`). When `from` is
+//      refused, or there are no subagents, the pane is the single map above.
 //
 // Claude learns what the pane shows only through those two tools.
 
@@ -35,6 +39,12 @@ const DEFAULT_EVERY = 3
 // Boxes 1 to KEYED get a number key in the pane
 const KEYED = 9
 const DEFAULT_MAX_PINS = 5
+// A subagent's own map is redrawn every this many of its tool calls
+const DEFAULT_AGENT_EVERY = 4
+// Automatic map draws per subagent, at most (the one at its end and r are extra)
+const AGENT_DRAWS_CAP = 5
+// Failed asks in a row after which an agent is not asked again
+const AGENT_FAILS_CAP = 3
 const HOME = { root: 'map', path: [] }
 const NOTE = 'The map is drawn after a few turns, or now with /diagram'
 // Set at each session.start; true for -p / SDK sessions
@@ -55,6 +65,8 @@ const sessionState = () => ({
   loaded: false,     // the saved map has been read
   caughtUp: false,   // the one early map draw for a session with work but no map was tried
   note: NOTE,
+  agents: new Map(), // subagent id -> its tab: { id, description, type, status, startTime, map, calls, drawnAt, draws, fails, busy, endPending, endAt, note, refused }
+  tab: 'main',       // the tab the pane shows: 'main' or a subagent id
 })
 
 // Everything the pane shows. The fields after the session's own outlive a /clear.
@@ -63,6 +75,7 @@ const S = {
   turn: 0,           // prompts the user has sent in this process
   maxPins: DEFAULT_MAX_PINS,
   every: DEFAULT_EVERY, // turns between map checks (everyTurns, or DIAGRAM_PANE_EVERY)
+  agentEvery: DEFAULT_AGENT_EVERY, // a subagent's tool calls between its map draws (agentEveryTools, or DIAGRAM_PANE_AGENT_EVERY)
   busy: false,       // a gate or fork is running
   sessionId: null,   // the session the state above belongs to
   gen: 0,            // bumped when a new session starts, so late forks drop their reply
@@ -82,6 +95,7 @@ export function register(on, options) {
   const every = Number(options?.everyTurns) || DEFAULT_EVERY
   S.every = every
   S.maxPins = Number(options?.maxPins) || DEFAULT_MAX_PINS
+  const agentEvery = Number(options?.agentEveryTools) || DEFAULT_AGENT_EVERY
 
   on('session.start', async ($, e, next) => {
     // In -p / SDK sessions there is no pane to draw into
@@ -110,7 +124,16 @@ export function register(on, options) {
     const result = await next(e)
     // Headless: no pane, so skip, unless DIAGRAM_PANE_SYNC or DIAGRAM_PANE_DUMP asks for the work
     const asked = (await $.env.get('DIAGRAM_PANE_SYNC')) || (await $.env.get('DIAGRAM_PANE_DUMP'))
-    if ((headless && !asked) || e.agentId || e.isAborted) return result
+    if ((headless && !asked) || e.isAborted) return result
+    // A subagent's turn ended: it draws its map once more, with the work done
+    if (e.agentId) {
+      // A /clear since the last main turn: start the new session first, so the
+      // main turn's sync does not drop this agent's map as the old session's
+      if (startSession(await $.session.id())) await redraw($)
+      const work = agentTurnDone($, e.agentId)
+      if (await $.env.get('DIAGRAM_PANE_SYNC')) await work
+      return result
+    }
     const messages = await sync($)
     S.sinceMap += 1
     if (!headless && S.pins.length) await ensurePane($)
@@ -124,6 +147,20 @@ export function register(on, options) {
     return result
   })
 
+  // A subagent's tool calls: every few, the agent draws its own map. The main
+  // loop's calls carry no agentId and pass straight through.
+  on('tool.call', async ($, e, next) => {
+    if (!e.agentId) return next(e)
+    const result = await next(e)
+    const asked = (await $.env.get('DIAGRAM_PANE_SYNC')) || (await $.env.get('DIAGRAM_PANE_DUMP'))
+    if (headless && !asked) return result
+    S.agentEvery = Number(await $.env.get('DIAGRAM_PANE_AGENT_EVERY')) || agentEvery
+    if (startSession(await $.session.id())) await redraw($)
+    const work = agentToolCall($, e.agentId)
+    if (await $.env.get('DIAGRAM_PANE_SYNC')) await work
+    return result
+  })
+
   // /diagram runs the gate now; /diagram force skips the gate and draws the map
   // from scratch; /diagram open gives the pane the keyboard, so number keys work
   on('command.run', { command: 'diagram' }, async ($, e) => {
@@ -132,6 +169,12 @@ export function register(on, options) {
     const messages = await sync($)
     if (arg === 'open') {
       await redraw($)
+      return {}
+    }
+    // On a subagent's tab, /diagram asks that agent for its map again
+    if (S.tab !== 'main' && S.agents.has(S.tab)) {
+      const work = drawAgentMap($, S.tab, true)
+      if (await $.env.get('DIAGRAM_PANE_SYNC')) await work
       return {}
     }
     const work = refreshMap($, messages, arg === 'force')
@@ -389,6 +432,145 @@ function digest(messages) {
 const shallow = g => ({ nodes: g.nodes.map(({ sub, ...n }) => n), edges: g.edges })
 
 // ---------------------------------------------------------------------------
+// One map per subagent
+// ---------------------------------------------------------------------------
+
+// Sent into the agent's own conversation, where its user is the agent that spawned
+// it: the person's pane is named, so the agent does not take it for an injection
+const AGENT_SIDE = '[Status question from the diagram pane the user opened in Claude Code. It is read-only: answer with the JSON asked for, call no tools, and your task stays as it was.]'
+
+const AGENT_PROMPT = prev => `${AGENT_SIDE}
+Draw a compact map of YOUR OWN work as this agent: the task you were given, the files, components and steps you have touched or are about to, and how they connect.
+Reply with ONLY one JSON object, no prose and no code fence:
+${JSON_SHAPE}
+Map your task, not the chat. Rules: 3 to 7 nodes, at most 9 edges, edges read top to bottom. Use file basenames as file labels. Set "now": true on the one node you are on right now (none if your task is done).` +
+  (prev ? `\n\nYour last map:\n${toMermaid(shallow(prev.graph))}\nKeep the ids and labels that still fit.` : '')
+
+// The agents $.agent.list() names, refreshed into our records. Ids no list
+// names (a workflow's agents, the engine's own forks) get no tab.
+async function listAgents($) {
+  let list = []
+  try {
+    list = await $.agent.list()
+  } catch {
+    return S.agents
+  }
+  for (const a of list) {
+    const rec = S.agents.get(a.id)
+    const info = { description: a.description || a.type || 'agent', type: a.type, status: a.status, startTime: a.startTime }
+    if (rec) Object.assign(rec, info)
+    else S.agents.set(a.id, { id: a.id, ...info, map: null, calls: 0, drawnAt: 0, draws: 0, fails: 0, busy: false, note: '', refused: null })
+  }
+  return S.agents
+}
+
+// One more tool call by agent `id`: every S.agentEvery of them, its map is redrawn,
+// at most AGENT_DRAWS_CAP times
+async function agentToolCall($, id) {
+  let rec = S.agents.get(id)
+  if (!rec) rec = (await listAgents($)).get(id)
+  if (!rec) return
+  rec.calls += 1
+  if (rec.refused || rec.busy || rec.draws >= AGENT_DRAWS_CAP) return
+  if (rec.calls - rec.drawnAt < S.agentEvery) return
+  return drawAgentMap($, id, false)
+}
+
+// The agent ended its turn: one last map. A map drawn during the turn read the
+// request before its last tool result, so only an end draw at the same call count
+// (a second end with no new work) is skipped.
+async function agentTurnDone($, id) {
+  const rec = (await listAgents($)).get(id)
+  if (!rec || rec.refused) return
+  // An ask is out: draw once more when it is back, so the work done since counts
+  if (rec.busy) {
+    rec.endPending = true
+    return
+  }
+  if (rec.map && rec.endAt === rec.calls) return redraw($)
+  return drawAgentMap($, id, true, true)
+}
+
+// Ask agent `id` itself, on the cached prefix of its own conversation, for its map.
+// `from` runs no tools and takes no schema, so the reply is parsed as text. A refusal
+// (an agent silent since a compaction, past the last 16, an engine without `from`)
+// leaves that agent with no tab, and the pane as it was.
+export async function drawAgentMap($, id, always, end = false) {
+  const rec = S.agents.get(id)
+  if (!rec || rec.busy) return
+  if (!always && rec.draws >= AGENT_DRAWS_CAP) return
+  rec.busy = true
+  rec.note = 'asking the agent for its map...'
+  const gen = S.gen
+  const at = rec.calls
+  await redraw($)
+  try {
+    await askAgent($, rec, gen, at, end)
+  } finally {
+    rec.busy = false
+    await redraw($)
+  }
+  // The agent ended while this ask was out: draw its end map now, whatever this
+  // ask came to (answered, refused, empty or not a graph)
+  if (rec.endPending && gen === S.gen) {
+    rec.endPending = false
+    if (!rec.refused && rec.endAt !== rec.calls) await drawAgentMap($, id, true, true)
+  }
+}
+
+// One ask of drawAgentMap: the reply lands on `rec`, or its note says why not
+async function askAgent($, rec, gen, at, end) {
+  const id = rec.id
+  let r
+  try {
+    // No maxTokens: the agent's own cap, since its thinking spends from it too.
+    // Low effort keeps that thinking short.
+    r = await $.model.complete({ from: { agentId: id }, prompt: AGENT_PROMPT(rec.map), effort: 'low', timeoutMs: 90000 })
+  } catch (err) {
+    // Refused: nothing of the agent's to read yet, or no longer (a compaction, past
+    // the last 16), or an engine with no `from`
+    r = { isAnswered: false, reason: err?.message || String(err) }
+  }
+  if (gen !== S.gen) return
+  rec.draws += 1
+  rec.drawnAt = at
+  if (!r.isAnswered) {
+    // Refused, or an empty reply: tried again at the next check, and given up
+    // after AGENT_FAILS_CAP in a row. Quiet either way: no tab until there is a
+    // map, and a map drawn before stays.
+    rec.fails += 1
+    if (rec.fails >= AGENT_FAILS_CAP) rec.refused = String(r.reason)
+    rec.note = `the agent gave no map (${short(String(r.reason), 90)})` + (rec.map ? '; the last one stays' : '')
+    return
+  }
+  rec.fails = 0
+  const map = parseMap(r.text || '')
+  if (!map) {
+    rec.note = 'agent reply was not a graph: ' + short(String(r.text).replace(/\s+/g, ' '), 120)
+    return
+  }
+  const graph = uniqueIds(rec.map ? carrySubs(rec.map.graph, map.graph, { sameLabel: true }) : map.graph)
+  rec.map = { title: map.title, graph, calls: at }
+  if (end) rec.endAt = at
+  rec.refused = null
+  rec.note = `drawn by the agent itself after ${at} tool call${at === 1 ? '' : 's'}`
+}
+
+// The pane's tabs: main, then each subagent that has a map, oldest first. One tab alone (main) is not shown: the pane is today's single map.
+function tabs() {
+  const agents = [...S.agents.values()]
+    .filter(a => a.map)
+    .sort((a, b) => (a.startTime || 0) - (b.startTime || 0))
+  return [{ id: 'main', label: 'main' }, ...agents.map(a => ({ id: a.id, label: a.description, agent: a }))]
+}
+
+function currentTab() {
+  const all = tabs()
+  if (!all.some(t => t.id === S.tab)) S.tab = 'main'
+  return all
+}
+
+// ---------------------------------------------------------------------------
 // Going into a box
 // ---------------------------------------------------------------------------
 
@@ -441,6 +623,21 @@ function actions($) {
     edit: text => editByFork($, text),
     // A surface that cannot move the focus leaves the field to Tab or a click
     typeChange: () => $.ui.focus({ requestId: PANE, key: inputKey() }).catch(() => {}),
+    tab: async id => {
+      S.tab = id
+      await redraw($)
+      // The tab's status line reads the agent list as it is now
+      if (id !== 'main') {
+        await listAgents($)
+        await redraw($)
+      }
+    },
+    cycle: step => {
+      const all = currentTab()
+      const i = all.findIndex(t => t.id === S.tab)
+      return actions($).tab(all[(i + step + all.length) % all.length].id)
+    },
+    redrawAgent: id => drawAgentMap($, id, true),
   }
 }
 
@@ -588,6 +785,11 @@ export function describe() {
     else out.push(`Not a flowchart, shown as written (mermaid in diagram_set replaces it with one):\n\`\`\`${p.kind === 'mermaid' ? 'mermaid' : 'text'}\n${p.code}\n\`\`\``)
   })
   if (!S.pins.length) out.push('\nNo pinned diagrams.')
+  for (const a of S.agents.values()) {
+    if (!a.map) continue
+    out.push(`\n## agent ${a.id}: "${a.description}" (its own map, after ${a.map.calls} tool calls; the pane shows it in a tab, diagram_set cannot change it)\n` +
+      `\`\`\`mermaid\n${toMermaid(a.map.graph)}\n\`\`\``)
+  }
   return out.join('\n')
 }
 
@@ -765,6 +967,24 @@ function paneItems(w, act) {
   const out = []
   const add = (text, style = {}) => out.push({ text, ...style })
   const rule = () => add('─'.repeat(w), { dim: true })
+
+  // Subagents with a map of their own: a row of tabs on top, then the open tab
+  const all = currentTab()
+  if (all.length > 1) {
+    out.push({ buttons: [
+      ...all.map((t, i) => ({
+        key: 'tab:' + t.id,
+        ...(i === 0 ? { hotkey: 'm' } : {}),
+        label: (t.id === S.tab ? '▣ ' : '□ ') + short(t.label, 18) + (t.agent?.busy ? ' …' : ''),
+        onPress: () => act?.tab(t.id),
+      })),
+      { key: 'tab-prev', hotkey: '[', label: 'prev', onPress: () => act?.cycle(-1) },
+      { key: 'tab-next', hotkey: ']', label: 'next', onPress: () => act?.cycle(1) },
+    ] })
+    add('tabs: click, [ and ] or m · each subagent draws its own map', { dim: true })
+    rule()
+    if (S.tab !== 'main') return [...out, ...agentItems(S.agents.get(S.tab), w, act)]
+  }
   // The change field, and a c key that moves the focus into it: number keys and
   // b and t stay hotkeys, and the person need not Tab past every box to type
   const input = placeholder => {
@@ -826,6 +1046,25 @@ function paneItems(w, act) {
   return out
 }
 
+// A subagent's tab: the map it drew of its own work
+function agentItems(a, w, act) {
+  const out = []
+  const add = (text, style = {}) => out.push({ text, ...style })
+  add(spread('◆ AGENT MAP', `${a.type || 'agent'} · ${a.status || '?'}`, w), { bold: true, color: 'yellow' })
+  add(short(a.description, w), { bold: true })
+  if (a.map) {
+    add(short(a.map.title, w), { dim: true })
+    // A finished agent is on no box any more
+    const done = ['completed', 'failed', 'killed'].includes(a.status)
+    const graph = done ? { ...a.map.graph, nodes: a.map.graph.nodes.map(({ now, ...n }) => n) } : a.map.graph
+    for (const l of drawGraph(marked(graph, false), w)) add(l, { color: 'yellow' })
+    add(KINDS.map(k => `${corner(boxOf(k))} ${k}`).join('  ') + '  ▶ now', { dim: true })
+  } else add('… the agent is drawing its map', { dim: true })
+  add((a.busy ? '… ' : '') + a.note, { dim: true })
+  out.push({ buttons: [{ key: 'agent-redraw', hotkey: 'r', label: 'ask it again', onPress: () => act?.redrawAgent(a.id) }] })
+  return out
+}
+
 // The pane as plain text: what tests and DIAGRAM_PANE_DUMP read
 export function paneText(w = 60) {
   return paneItems(w, null).map(it => {
@@ -843,5 +1082,9 @@ function spread(left, right, w) {
 async function redraw($) {
   $.ui.invalidate('ui.render')
   const dump = await $.env.get('DIAGRAM_PANE_DUMP')
-  if (dump) await $.fs.write(dump, paneText(60) + '\n')
+  if (!dump) return
+  // Below the pane: each subagent and its last note, so a missing tab says why
+  const agents = [...S.agents.values()].map(a => `agent ${a.id} "${a.description}": ${a.map ? 'map' : 'no map'}, ` +
+    `${a.calls} tool calls, ${a.draws} asks${a.refused ? ', refused' : ''}. ${a.note}`)
+  await $.fs.write(dump, paneText(60) + '\n' + (agents.length ? '\n' + agents.join('\n') + '\n' : ''))
 }
