@@ -11,11 +11,6 @@
 [extend]
 useDefault = true
 
-[[rules]]
-id = "placeholder"
-description = "unused; the allowlist below is the point of this file"
-regex = '''$^'''
-
 [allowlist]
 description = "synthetic fixtures for the detector's own test suite"
 paths = [
