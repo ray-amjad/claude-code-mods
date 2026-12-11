@@ -87,6 +87,42 @@ test('PowerShell gets the real value, but not in a commit', async ($, on) => {
   expect(String(seen.at(-1).command)).not.toContain(KEY)
 })
 
+// git's options that take a separate value (--work-tree C:/repo) still lead to the commit
+for (const [tool, command] of [
+  ['PowerShell', (t: string) => `git --work-tree C:/repo commit -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git --git-dir C:/repo/.git commit -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git.exe --git-dir "C:\\My Repo\\.git" --work-tree 'C:\\My Repo' tag -a v1 -m "rotate ${t}"`],
+  ['PowerShell', (t: string) => `git --namespace ns notes add -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git --work-tree /x commit -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git --git-dir /x/.git --work-tree /x commit -m "rotate ${t}"`],
+  ['Bash', (t: string) => `git --no-pager --git-dir=/x/.git --work-tree /x tag -a v1 -m "rotate ${t}"`],
+] as [string, (t: string) => string][]) {
+  test(`${tool}: ${command('TAG')} keeps the placeholder`, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+    const tag = await placeholderFor($)
+    await call($, { tool, command: command(tag) })
+    expect(String(seen.at(-1).command)).toContain(tag)
+    expect(String(seen.at(-1).command)).not.toContain(KEY)
+  })
+}
+
+// ...but a git command that publishes nothing still gets the real value
+for (const [tool, command] of [
+  ['PowerShell', (t: string) => `git --no-pager log; node app.js ${t}`],
+  ['PowerShell', (t: string) => `git status; node app.js ${t}`],
+  ['PowerShell', (t: string) => `git --work-tree C:/repo status; node app.js ${t}`],
+  ['Bash', (t: string) => `git --no-pager log && node app.js ${t}`],
+  ['Bash', (t: string) => `git status && node app.js ${t}`],
+  ['Bash', (t: string) => `git --git-dir /x/.git log && node app.js ${t}`],
+] as [string, (t: string) => string][]) {
+  test(`${tool}: ${command('TAG')} gets the real value`, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
+    const tag = await placeholderFor($)
+    await call($, { tool, command: command(tag) })
+    expect(String(seen.at(-1).command)).toContain(KEY)
+  })
+}
+
 for (const tool of ['WebFetch', 'WebSearch', 'Agent']) {
   test(`a placeholder stays a placeholder inside ${tool}`, async ($, on) => {
     const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))

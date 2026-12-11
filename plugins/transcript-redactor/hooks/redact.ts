@@ -50,13 +50,14 @@ function guard(text: string, next: Budget): void {
 // Its placeholders stay placeholders: a commit message or an issue body that
 // quotes one must not carry the real key off the machine. The whole command
 // is left as written, so a step that needs the key goes in its own call.
+// git's options that take a separate value (-C dir, --work-tree dir) are skipped with it.
 const PUBLISHES =
-  /\bgit\b(?:[ \t]+-[cC][ \t]+\S+|[ \t]+--?[\w-]+(?:=\S+)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b/
+  /\bgit\b(?:[ \t]+-[cC][ \t]+\S+|[ \t]+--(?:git-dir|work-tree|namespace|super-prefix)[ \t]+\S+|[ \t]+--?[\w-]+(?:=\S+)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b/
 // PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
 // option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
 // splatted arguments (gh @a), whose subcommand can't be seen.
 const PS_PUBLISHES =
-  /\bgit(?:\.exe)?\b["']?(?:[ \t]+-c[ \t]+(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|\S+)|[ \t]+--?[\w-]+(?:=(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|\S+))?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:\.exe)?\b["']?[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b|(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w+.-])["']?(?:(?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*?[ \t]@|[ \t]+\$)\w/i
+  /\bgit(?:\.exe)?\b["']?(?:[ \t]+(?:-c|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|\S+)|[ \t]+--?[\w-]+(?:=(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|\S+))?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:\.exe)?\b["']?[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b|(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w+.-])["']?(?:(?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*?[ \t]@|[ \t]+\$)\w/i
 // A PowerShell command starting a process (Start-Process, or saps and start as
 // a command) keeps placeholders: what it runs may be known only at runtime
 const PS_LAUNCHER = /start-process|(?:^|[;&|{(]|\$[\w:]+[ \t]*=)[ \t]*(?:saps|start)(?![\w-])/im

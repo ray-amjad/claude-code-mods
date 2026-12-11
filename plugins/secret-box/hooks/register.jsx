@@ -43,6 +43,8 @@ const PS_MOVES = /\b(?:set-location|push-location|pop-location|start-process|set
 const PS_QUOTED = /@(['"])\r?\n[\s\S]*?\r?\n\1@|"[^"]*"|'[^'\n]*'|(?<![^\s;|&{(])#[^\n]*/g
 // A quoted path to git run with & stays git: & "C:\Program Files\Git\cmd\git.exe" @a
 const psMasked = command => command.replace(PS_QUOTED, (m, _, at) => m[0] === '#' ? '#' : /&[ \t]*$/.test(command.slice(0, at)) && /(?:^["']|[\\/])git(?:\.exe)?["']$/i.test(m) ? 'git' : '""')
+// The same call read as the plain git it runs, for the commit guard: & 'git.exe' add .env is git add .env
+const psCalledGit = command => command.replace(/&[ \t]*(["'])(?:[^"'\n]*[\\/])?git(?:\.exe)?\1(?![^\s;|&)}])/gi, 'git')
 
 export function register(on, options) {
   // request_secret answers with a live placeholder: keep it live
@@ -79,7 +81,7 @@ export function register(on, options) {
     if (ps && /\bcommit\b/.test(command) && (/env:[\\/]?GIT_(?!(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)\b)/i.test(command) || PS_MOVES.test(psMasked(command)))) {
       return { deny: "secret-box: this command changes folder in a way the guard can't follow, so it can't check this commit. Commit in a separate call, or name the folder with git -C." }
     }
-    const why = await commitBlockReason($, ps ? command.replace(/\\/g, '/').replace(/\b(?:git(?:\.exe)?|cd|pushd|popd)\b/gi, w => w.toLowerCase()) : command)
+    const why = await commitBlockReason($, ps ? psCalledGit(command).replace(/\\/g, '/').replace(/\b(?:git(?:\.exe)?|cd|pushd|popd)\b/gi, w => w.toLowerCase()) : command)
     return why ? { deny: `secret-box: ${why} A pushed key can't be taken back.` } : next(e)
   }).catch(() => ({ deny: 'secret-box: the .env guard failed, so this call is blocked to be safe.' }))
 

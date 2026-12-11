@@ -1178,6 +1178,29 @@ for (const [command, file] of [
   })
 }
 
+// & runs a quoted path to git as git: the guard reads it as git
+for (const command of [
+  "& 'git.exe' add .env; & 'git.exe' commit -m x", '& "git" add .env', "& 'C:\\Program Files\\Git\\cmd\\git.exe' add .env",
+  '& "C:\\Program Files\\Git\\cmd\\git.exe" add -f .env.local', "&'GIT.EXE' add .env",
+]) {
+  test(`PowerShell: ${JSON.stringify(command)} is refused`, async ($, on) => {
+    stubs(on)
+    expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(true)
+  })
+}
+
+test("PowerShell: & 'git.exe' commit with a staged .env is refused", async ($, on) => {
+  stubs(on, { staged: '.env\n' })
+  expect(Boolean((await call($, { tool: 'PowerShell', command: "& 'C:\\Program Files\\Git\\cmd\\git.exe' commit -m wip" })).deny)).toBe(true)
+})
+
+for (const command of ["& 'git.exe' status", '& "C:\\Program Files\\Git\\cmd\\git.exe" add src\\app.js', "& 'C:\\Tools\\digit.exe' add .env"]) {
+  test(`PowerShell: ${JSON.stringify(command)} runs`, async ($, on) => {
+    stubs(on)
+    expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(false)
+  })
+}
+
 for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'git --% add .env']) {
   test(`PowerShell: ${JSON.stringify(command)} is refused`, async ($, on) => {
     stubs(on)
