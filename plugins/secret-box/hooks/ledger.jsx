@@ -83,6 +83,7 @@ export function targetOf(e) {
 // The command with its literal text blanked: single-quoted strings (outside
 // double quotes) and an escaped $ (\$ in bash, `$ in PowerShell) print a name,
 // they don't expand it. So echo '$STRIPE_SECRET_KEY' is no use of the key.
+// Comments are blanked too, so a quote inside one (# don't) hides nothing.
 export function expandable(command, isPowerShell) {
   const escape = isPowerShell ? '`' : '\\'
   let out = ''
@@ -91,11 +92,29 @@ export function expandable(command, isPowerShell) {
     const c = command[i]
     if (c === escape) { i++; out += '  '; continue }
     if (c === '"') { inDouble = !inDouble; out += c; continue }
+    // A comment expands nothing, and a quote in it (# don't) opens no string.
+    // It starts a word: a#b and ${#NAME} are not comments.
+    if (!inDouble && isPowerShell && c === '<' && command[i + 1] === '#') {
+      const close = command.indexOf('#>', i + 2)
+      const end = close < 0 ? command.length - 1 : close + 1
+      out += ' '.repeat(end - i + 1)
+      i = end
+      continue
+    }
+    if (!inDouble && c === '#' && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
+      const newline = command.indexOf('\n', i)
+      const end = newline < 0 ? command.length : newline
+      out += ' '.repeat(end - i)
+      i = end - 1
+      continue
+    }
     if (c === "'" && !inDouble) {
       let end = command.indexOf("'", i + 1)
       // PowerShell doubles a quote inside a single-quoted string: 'it''s'
       while (isPowerShell && end >= 0 && command[end + 1] === "'") end = command.indexOf("'", end + 2)
-      if (end < 0) end = command.length - 1
+      // A quote that never closes is no string (the shell would refuse the
+      // command): blank nothing rather than hide what follows
+      if (end < 0) { out += c; continue }
       out += ' '.repeat(end - i + 1)
       i = end
       continue
@@ -216,8 +235,9 @@ async function switchSession($, loaded) {
     await saveLedger($)
     const stored = await readStore($, await projectRoot($))
     state.session = id
-    state.entries = stored.entries.filter(entry => entry.session === id)
-    state.unsaved = []
+    // An entry the save could not write stays in state.unsaved: it carries its
+    // own session, so a later turn's end writes it once the store takes writes
+    state.entries = [...stored.entries, ...state.unsaved].filter(entry => entry.session === id)
     $.ui.invalidate('ui.render')
   } catch {}
 }
