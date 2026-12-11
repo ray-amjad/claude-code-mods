@@ -10,6 +10,7 @@ In -p / SDK sessions the drop still applies, but no status line or bounce toast 
 
 - **Quick mode** (the default) uses no model and is instant. A short prompt that leans on "the thing", "stuff" or "that bug", or a bare "it" on the first prompt of a session, and names no file, feature or component, is bounced.
 - **Project mode** reads the project's own docs (`CLAUDE.md`, `docs/glossary.md`, decision records, specs) and asks Haiku whether the prompt is specific and uses the project's terms. If not, the toast suggests the right one: "This project calls that the Billing Panel. Is the wrong price in the plan display or an invoice?"
+- **Knows what "it" means.** In both modes, a short vague prompt mid-conversation ("fix it", "that bug") is put to the conversation itself. If it is clear what "it" points at, the prompt goes through and the toast says what it was taken to mean. If it could mean two things, it is bounced and you pick one of 2 or 3 rewrites (see below).
 - `/force <prompt>` sends anything past it. Slash commands always pass.
 
 It never sends anything to Claude itself. The reason and the suggestion are for you only.
@@ -17,6 +18,25 @@ It never sends anything to Claude itself. The reason and the suggestion are for 
 ![Quick mode bounces "fix the thing" with no model call; on the right, /force sends a prompt past the bouncer and Claude answers](images/quick.png)
 
 ![How it works: you press Enter, the prompt.submit hook picks quick or project mode, project mode reads the docs with $.fs and asks Haiku, and the verdict either drops the prompt or lets Claude have it](images/how-it-works.png)
+
+## Knows what "it" means
+
+Claude reports two failing tests, and you type `fix it`. Which one?
+
+The mod asks the live conversation, with one side question on its cached prefix:
+
+```js
+$.model.complete({ from: {}, prompt: 'I am about to send "fix it". Is it clear what "it" refers to? JSON only.' })
+```
+
+`from: {}` sends the question after the conversation's last request, so the model reads everything Claude read, the API serves it from the prompt cache, and no tools run. It takes about a second.
+
+- **Clear**: the prompt goes through. A toast and the status line say what it was taken to mean: `"that bug" = add in math.js returning a - b instead of a + b`.
+- **Ambiguous**: the prompt is bounced, and Claude Code's question dialog offers 2 or 3 rewrites built from the conversation, each naming the file or function: `Fix divide in math.js so it throws on division by zero`. Pick one and it fills the prompt box; press Enter to send it. Esc puts your prompt back.
+- It only runs mid-conversation, on a prompt of 15 words or fewer that leans on "it", "that", "the thing" and so on and names nothing. Short answers such as `yes`, `do it` or `go ahead` never ask.
+- If the check can't run (Claude Code before 2.1.341, a refused `from` after a compaction, no answer, no JSON), the rules decide as before: in quick mode a mid-conversation "it" passes and "the thing" bounces.
+- In project mode a clear prompt still goes through the glossary check: the conversation settles what "it" points at, never the project's terms. `fix that retry thing` is bounced for "retry thing" even when it is clear which retry you mean.
+- Turn it off with the `contextCheck` setting.
 
 ## Install
 
@@ -55,6 +75,7 @@ Then try `the payments page shows the wrong price, fix it`, `add a CSV export to
 | `mode` | `quick` | `quick` or `project`. Set it with `/plugin configure prompt-bouncer@claude-code-mods`. |
 | `docs` | `CLAUDE.md,docs/glossary.md,docs/decisions/*.md,specs/*.md,docs/specs/*.md` | The files project mode reads, comma-separated, from the folder Claude Code runs in. A `*` matches file names inside one folder. |
 | `maxDocChars` | 20000 | Docs past this many characters are cut, so the check stays cheap |
+| `contextCheck` | `true` | Ask the conversation what a vague mid-conversation prompt means |
 | `PROMPT_BOUNCER_MODE` (env) | unset | Overrides `mode` for one session: `PROMPT_BOUNCER_MODE=project claude` |
 
 ## How it works
@@ -68,7 +89,8 @@ Then try `the payments page shows the wrong price, fix it`, `add a CSV export to
 
 ## Limits
 
-- Project mode adds a few seconds to each prompt (one Haiku call). Quick mode adds nothing.
+- Project mode adds a few seconds to each prompt (one Haiku call). Quick mode adds nothing, except the context check on a vague mid-conversation prompt.
+- The context check runs on the session's own model, so the conversation is a cache read; you pay for the short question and reply. It is the model judging, so expect the odd wrong call. `/force` is there for that.
 - Haiku is judging, so expect the odd miss or the odd bounce you disagree with. `/force` is there for that.
 - Quick mode is English only, and its word lists are short.
 - `docs` patterns support `*` inside one folder (`docs/decisions/*.md`), not `**`.
@@ -82,4 +104,4 @@ claude plugin validate .
 claude plugin test .
 ```
 
-Tested with Claude Code 2.1.296.
+Tested with Claude Code 2.1.341 (the context check needs it).
