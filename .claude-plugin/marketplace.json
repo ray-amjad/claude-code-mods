@@ -93,8 +93,8 @@
     {
       "name": "secret-box",
       "source": "./plugins/secret-box",
-      "description": "Claude can use a secret without seeing it: a masked box saves keys to .env and gives Claude a placeholder, every key a tool prints comes back as a placeholder, and committing .env is refused",
-      "version": "0.5.15",
+      "description": "Claude can use a secret without seeing it: a masked box saves keys to .env and gives Claude a placeholder, every key a tool prints comes back as a placeholder, committing .env is refused, and a ledger lists every tool call that used a key and flags a new host",
+      "version": "0.6.0",
       "author": {
         "name": "Ray Amjad"
       },
