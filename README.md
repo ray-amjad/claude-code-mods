@@ -29,7 +29,7 @@ Answer `y` to add the marketplace, then pick a scope. Or add the marketplace onc
 | [diagram-pane](plugins/diagram-pane) | A side pane that pins every diagram Claude draws, keeps a live map of the work, and lets you go into boxes and change them. |
 | [dream-pass](plugins/dream-pass) | A dreaming pass over Claude's memory folder: merges duplicates, rewrites stale entries, removes dead ones and tidies MEMORY.md, with a backup and undo. |
 | [jev-skill-suggestion](plugins/jev-skill-suggestion) | Scores every skill against your prompt with TypeSafe Jev as you type. Observe, block or steer which skill loads. |
-| [memory-fork](plugins/memory-fork) | Keeps auto-memory up to date in the background: after each turn Haiku decides whether memory needs a change, and a tool-less fork of the session drafts it. |
+| [memory-fork](plugins/memory-fork) | Keeps auto-memory up to date in the background: after each turn Haiku decides whether memory needs a change, a side question on the cached session drafts it as `save_memory` / `delete_memory` tool calls that the mod checks and writes. |
 | [prompt-bouncer](plugins/prompt-bouncer) | Bounces vague prompts before Claude sees them, and suggests the project's own term. |
 | [secret-box](plugins/secret-box) | Claude uses a secret without seeing it: a masked box saves keys to `.env`, Claude gets a placeholder, and committing `.env` is refused. |
 | [transcript-redactor](plugins/transcript-redactor) | Keeps secrets out of the session transcript: each one becomes a stable placeholder, and the real value goes back in on the way into a tool call. |
