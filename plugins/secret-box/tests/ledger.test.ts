@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { hostsOf, resetLedger, targetOf } from '../hooks/ledger.jsx'
+import { keepSecret } from '../hooks/detect.ts'
+import { envRefs, hostsOf, keyFor, nameKey, resetLedger, targetOf } from '../hooks/ledger.jsx'
 
 // A fake Stripe test key, built at run time so no key-shaped string sits in the repo
 const FAKE = ['sk', 'test', 'DEMO' + 'a1B2c3D4e5F6g7H8i9J0k1L2'].join('_')
@@ -20,6 +21,13 @@ test('targetOf names the hosts, else the file, else the command', async () => {
   expect(targetOf({ tool: 'Bash', command: 'curl https://api.stripe.com/v1' })).toEqual({ hosts: ['api.stripe.com'], target: 'api.stripe.com' })
   expect(targetOf({ tool: 'Write', file_path: '/repo/config.json' })).toEqual({ hosts: [], target: '/repo/config.json' })
   expect(targetOf({ tool: 'Bash', command: 'STRIPE=[x] node billing.js --live' })).toEqual({ hosts: [], target: 'STRIPE=[x] node billing.js' })
+})
+
+test('envRefs finds secret variables a shell command reads by name', async () => {
+  const known = new Set(['STRIPE_SECRET_KEY', 'DB_PASSWORD'])
+  expect(envRefs({ tool: 'Bash', command: 'set -a && . ./.env && curl -u "$STRIPE_SECRET_KEY:" https://x.io ${DB_PASSWORD} $PORT' }, known)).toEqual(['STRIPE_SECRET_KEY', 'DB_PASSWORD'])
+  expect(envRefs({ tool: 'PowerShell', command: 'curl.exe -u "$env:STRIPE_SECRET_KEY:" https://x.io' }, known)).toEqual(['STRIPE_SECRET_KEY'])
+  expect(envRefs({ tool: 'Write', command: '$STRIPE_SECRET_KEY' }, known)).toEqual([])
 })
 
 // Claude Code beneath the mod: .env holds the fake key, a tool "prints" what
@@ -122,4 +130,31 @@ test('the ledger is saved to the store at the turn\'s end without the value, and
   const ledger = store['ledger:/repo']
   expect(JSON.stringify(ledger)).toContain('localhost:4243')
   expect(JSON.stringify(ledger)).not.toContain(FAKE)
+})
+
+test('a command that loads .env and reads $STRIPE_SECRET_KEY is in the ledger too', async ($, on) => {
+  const w = world(on)
+  await placeholder($) // the .env read teaches the mod which names hold secrets
+  await call($, { tool: 'Bash', command: 'set -a && . ./.env && set +a && curl -s -u "$STRIPE_SECRET_KEY:" https://api.stripe.com/v1/balance' })
+  await call($, { tool: 'Bash', command: 'set -a && . ./.env && set +a && curl -s -u "$STRIPE_SECRET_KEY:" http://localhost:4243/v1/balance' })
+  expect(w.said.join('\n')).toContain('STRIPE_SECRET_KEY → localhost:4243')
+  const pane = await paneText($)
+  expect(pane).toContain('as $STRIPE_SECRET_KEY')
+  expect(pane).toContain('⚠ localhost:4243 (new host)')
+})
+
+test('a command with no secret in it is not in the ledger', async ($, on) => {
+  world(on)
+  await placeholder($)
+  await call($, { tool: 'Bash', command: 'curl -s https://example.com/$PORT' })
+  expect(await paneText($)).toContain('0 secret uses this session')
+})
+
+test('a placeholder minted later around a named key (a subagent\'s "key:") is named after that key', async () => {
+  resetLedger()
+  const named = keepSecret(FAKE)
+  nameKey(named, 'STRIPE_SECRET_KEY')
+  expect(keyFor(keepSecret(`${FAKE}:`))).toBe('STRIPE_SECRET_KEY')
+  const other = keepSecret(['zz', 'Q9w8E7r6T5y4U3i2O1p0Aa'].join('_'))
+  expect(keyFor(other)).toBe(other) // no named key inside: shown as its placeholder
 })

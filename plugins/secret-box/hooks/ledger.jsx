@@ -4,14 +4,17 @@
 // sent to before is flagged on the tool's row and in a toast.
 //
 // It never holds a secret value. The redactor (./redact.ts) calls recordUse
-// with the call as Claude wrote it (placeholders, not values) and the
-// placeholders it swapped for real values. So the command the ledger keeps is
-// the placeholder version.
+// for every call, with the call as Claude wrote it (placeholders, not values)
+// and the placeholders it swapped for real values. A shell command that reads
+// a secret-named .env variable by name ($STRIPE_SECRET_KEY) counts too. The
+// command the ledger keeps is the placeholder version.
 //
 // This session's entries live in memory. At each turn's end they are added to
 // the plugin's $.store (a JSON file under the user's Claude Code config folder,
 // not in the project), one ledger per project folder, with the hosts each named
 // key has gone to, so a host seen in an earlier session is not new.
+
+import { restore } from './detect.ts'
 
 const PANE = 'secret-box-ledger'
 const MAX_ENTRIES = 200 // kept per project in $.store
@@ -22,6 +25,23 @@ const MAX_HOSTS = 50 // per key
 // only names are kept between sessions.
 const names = new Map()
 export const nameKey = (tag, name) => { if (tag && name) names.set(tag, name) }
+
+// The name for a placeholder. One the redactor minted later around a named key
+// (a subagent's task holding '[REDACTED-SECRET-…]:' gets a placeholder of its
+// own for "key:") is named after the key it holds. Values are compared here
+// in memory only, never kept.
+export function keyFor(tag) {
+  const named = names.get(tag)
+  if (named) return named
+  const value = restore(tag)
+  if (value === tag) return tag
+  let best
+  for (const [t, name] of names) {
+    const v = restore(t)
+    if (v !== t && v.length >= 8 && value.includes(v) && (!best || v.length > best.length)) best = { name, length: v.length }
+  }
+  return best ? best.name : tag
+}
 
 // This session: its id, its entries, the ones not yet in the store, and the
 // hosts each key has gone to (from the store at session start, then this session)
@@ -57,23 +77,40 @@ export function targetOf(e) {
   return { hosts: [], target: first || e.tool }
 }
 
+// The secret-named .env variables a shell command reads by name: $NAME,
+// ${NAME}, or PowerShell's $env:NAME. A command that loads .env and uses
+// "$STRIPE_SECRET_KEY" hands the key over as surely as a placeholder does.
+export function envRefs(e, known) {
+  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return []
+  const command = typeof e.command === 'string' ? e.command : ''
+  const out = []
+  for (const m of command.matchAll(/\$(?:env:)?\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
+    if (known.has(m[1]) && !out.includes(m[1])) out.push(m[1])
+  }
+  return out
+}
+
 const shorten = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 
 // The redactor's onUse. Synchronous on purpose: the hook API never hands `$`
 // to a callback, so the store write waits for the turn's end (saveLedger).
 // Returns the line to show when a key went to a host that is new for it.
 export function recordUse(e, tags, isRefused) {
+  // Placeholders swapped for values, then secret variables read by name
+  const viaTags = [...new Set(tags.map(keyFor))]
+  const byName = envRefs(e, new Set(names.values())).filter(name => !viaTags.includes(name))
+  const uses = [...viaTags.map(key => ({ key, via: 'placeholder' })), ...byName.map(key => ({ key, via: 'env' }))]
+  if (uses.length === 0) return undefined
   const { hosts, target } = targetOf(e)
   const command = typeof e.command === 'string' ? shorten(e.command.replace(/\s+/g, ' ').trim(), 160) : ''
   const flagged = []
-  for (const tag of tags) {
-    const key = names.get(tag) || tag
+  for (const { key, via } of uses) {
     const seen = state.known[key] || []
     // The first host a key goes to is where it is expected to go; a later different one is new.
     // A refused call sent nothing, so it teaches nothing and flags nothing.
     const newHosts = isRefused ? [] : hosts.filter(h => seen.length > 0 && !seen.includes(h))
     if (!isRefused && hosts.length) state.known[key] = [...seen, ...hosts.filter(h => !seen.includes(h))].slice(-MAX_HOSTS)
-    const entry = { at: Date.now(), session: state.session, key, tool: e.tool, hosts, newHosts, target, command, agent: e.agentId || 'main', refused: isRefused }
+    const entry = { at: Date.now(), session: state.session, key, via, tool: e.tool, hosts, newHosts, target, command, agent: e.agentId || 'main', refused: isRefused }
     state.entries.push(entry)
     state.unsaved.push(entry)
     if (newHosts.length) flagged.push(`${key} → ${newHosts.join(', ')}`)
@@ -156,7 +193,7 @@ export function registerLedgerPane(on) {
         {mine.length === 0 && <Text dimColor>No tool call has been handed a secret yet.</Text>}
         {mine.slice(-room).reverse().map(entry => (
           <Box flexDirection="column" marginTop={1}>
-            <Box>
+            <Text>
               <Text dimColor>{`${time(entry.at)} `}</Text>
               <Text color="yellow">{entry.key}</Text>
               <Text>{` → ${entry.tool} · `}</Text>
@@ -166,8 +203,9 @@ export function registerLedgerPane(on) {
                     : <Text color="green">{`${host} `}</Text>))
                 : <Text>{`${entry.target} `}</Text>}
               <Text dimColor>{`· ${entry.agent === 'main' ? 'main' : `subagent ${String(entry.agent).slice(0, 8)}`}`}</Text>
+              {entry.via === 'env' && <Text dimColor>{` · as $${entry.key}`}</Text>}
               {entry.refused && <Text color="red"> · refused</Text>}
-            </Box>
+            </Text>
             {entry.command && <Text dimColor>{`   $ ${entry.command}`}</Text>}
           </Box>
         ))}
