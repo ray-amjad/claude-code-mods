@@ -88,9 +88,14 @@ export function expandable(command, isPowerShell) {
   const escape = isPowerShell ? '`' : '\\'
   let out = ''
   let inDouble = false
+  // Whether the next character starts a word, as the shell reads it: an
+  // escaped space (a\ #b) joins the word, so the # after it is no comment
+  let atWordStart = true
   for (let i = 0; i < command.length; i++) {
     const c = command[i]
-    if (c === escape) { i++; out += '  '; continue }
+    const wasWordStart = atWordStart
+    atWordStart = !inDouble && /[\s;&|()]/.test(c)
+    if (c === escape) { i++; out += '  '; atWordStart = false; continue }
     if (c === '"') { inDouble = !inDouble; out += c; continue }
     // A comment expands nothing, and a quote in it (# don't) opens no string.
     // It starts a word: a#b and ${#NAME} are not comments.
@@ -101,7 +106,7 @@ export function expandable(command, isPowerShell) {
       i = end
       continue
     }
-    if (!inDouble && c === '#' && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
+    if (!inDouble && c === '#' && wasWordStart) {
       const newline = command.indexOf('\n', i)
       const end = newline < 0 ? command.length : newline
       out += ' '.repeat(end - i)
@@ -124,14 +129,29 @@ export function expandable(command, isPowerShell) {
   return out
 }
 
-export function envRefs(e, known) {
-  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return []
-  const command = expandable(typeof e.command === 'string' ? e.command : '', e.tool === 'PowerShell')
+const refsIn = (text, known) => {
   const out = []
-  for (const m of command.matchAll(/\$(?:env:)?\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
+  for (const m of text.matchAll(/\$(?:env:)?\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
     if (known.has(m[1]) && !out.includes(m[1])) out.push(m[1])
   }
   return out
+}
+
+// The names the shell surely expands
+export function envRefs(e, known) {
+  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return []
+  return refsIn(expandable(typeof e.command === 'string' ? e.command : '', e.tool === 'PowerShell'), known)
+}
+
+// Every secret name in a shell command, and whether the reading above is sure
+// it expands. Shell parsing has edge cases, so the ledger errs towards a
+// warning: a name it thinks is literal (in single quotes, escaped, in a
+// comment) is still a use, but only a sure use teaches a host.
+export function envUses(e, known) {
+  if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return []
+  const sure = envRefs(e, known)
+  const all = refsIn(typeof e.command === 'string' ? e.command : '', known)
+  return all.map(name => ({ name, isSure: sure.includes(name) }))
 }
 
 const shorten = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -142,22 +162,26 @@ const shorten = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 export function recordUse(e, tags, isRefused) {
   // Placeholders swapped for values, then secret variables read by name
   const viaTags = [...new Set(tags.map(keyFor))]
-  const byName = envRefs(e, new Set(names.values())).filter(name => !viaTags.includes(name))
-  const uses = [...viaTags.map(key => ({ key, via: 'placeholder' })), ...byName.map(key => ({ key, via: 'env' }))]
+  const byName = envUses(e, new Set(names.values())).filter(use => !viaTags.includes(use.name))
+  const uses = [
+    ...viaTags.map(key => ({ key, via: 'placeholder', isSure: true })),
+    ...byName.map(use => ({ key: use.name, via: 'env', isSure: use.isSure })),
+  ]
   if (uses.length === 0) return undefined
   const { hosts, target } = targetOf(e)
   const command = typeof e.command === 'string' ? shorten(e.command.replace(/\s+/g, ' ').trim(), 160) : ''
   const flagged = []
-  for (const { key, via } of uses) {
+  for (const { key, via, isSure } of uses) {
     const seen = state.known[key] || []
     // The first host a key goes to is where it is expected to go; a later different one is new.
     // A refused call sent nothing, so it teaches nothing and flags nothing.
+    // A use that may not be one (the name looked literal) can warn but never teaches.
     const newHosts = isRefused ? [] : hosts.filter(h => seen.length > 0 && !seen.includes(h))
-    if (!isRefused && hosts.length) state.known[key] = [...seen, ...hosts.filter(h => !seen.includes(h))].slice(-MAX_HOSTS)
-    const entry = { at: Date.now(), session: state.session, key, via, tool: e.tool, hosts, newHosts, target, command, agent: e.agentId || 'main', refused: isRefused }
+    if (!isRefused && isSure && hosts.length) state.known[key] = [...seen, ...hosts.filter(h => !seen.includes(h))].slice(-MAX_HOSTS)
+    const entry = { at: Date.now(), session: state.session, key, via, tool: e.tool, hosts, newHosts, target, command, agent: e.agentId || 'main', refused: isRefused, ...(isSure ? {} : { maybe: true }) }
     state.entries.push(entry)
     state.unsaved.push(entry)
-    if (newHosts.length) flagged.push(`${key} → ${newHosts.join(', ')}`)
+    if (newHosts.length) flagged.push(`${key}${isSure ? '' : ' (maybe)'} → ${newHosts.join(', ')}`)
   }
   if (state.entries.length > MAX_ENTRIES) state.entries.splice(0, state.entries.length - MAX_ENTRIES)
   return flagged.length ? `secret-box: ⚠ sent to a new host: ${flagged.join('; ')} (/secrets ledger)` : undefined
@@ -292,7 +316,7 @@ export function registerLedgerPane(on) {
                     : <Text color="green">{`${host} `}</Text>))
                 : <Text>{`${entry.target} `}</Text>}
               <Text dimColor>{`· ${entry.agent === 'main' ? 'main' : `subagent ${String(entry.agent).slice(0, 8)}`}`}</Text>
-              {entry.via === 'env' && <Text dimColor>{` · as $${entry.key}`}</Text>}
+              {entry.via === 'env' && <Text dimColor>{` · ${entry.maybe ? 'maybe ' : ''}as $${entry.key}`}</Text>}
               {entry.refused && <Text color="red"> · refused</Text>}
             </Text>
             {entry.command && <Text dimColor>{`   $ ${entry.command}`}</Text>}
