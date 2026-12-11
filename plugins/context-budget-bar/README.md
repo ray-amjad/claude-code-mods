@@ -46,6 +46,8 @@ Optional environment variables.
 - MCP tools are added up per server, leaving out the ones tool search has not loaded yet.
 - The one figure the mod estimates itself is the single biggest tool result: the longest tool result text in the last 300 transcript rows (`$.session.messages`), at 4 characters a token. It is marked `≈` wherever it shows.
 - The band is one `Button` card, so a click anywhere on it opens the pane; `b` is its hotkey while the band has the keys.
+- `/context-budget`'s printed text is kept with the session, and off this machine while Remote Control is connected. So it names the biggest memory file by where it loads from (`Project memory file`) and a tool result by its tool alone, unless Claude Code says the output stays here (`isPersistedOffBox: false`). The band and the pane, which are only drawn, keep the paths.
+- A `Count exactly` pressed while a reading is running waits for it and then counts in full; a measurement queued behind the full count does not replace it.
 - If the engine gives no breakdown, or refuses one, the bar falls back to the plain fill (`58k / 1M · 6%`) in one colour and says so.
 
 ## Limits

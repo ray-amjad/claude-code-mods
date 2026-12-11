@@ -17,8 +17,10 @@ let context = null // the plain fill, the fallback when there is no breakdown
 let counted = false // the breakdown came from the token-count API (`full`), not the local estimate
 /** @type {import('./budget.js').Item | null} */
 let biggestResult = null // the biggest single tool result, estimated from its text
-let busy = false
-let again = false
+/** @type {Promise<void> | null} */
+let running = null // the reads in flight, which later calls join
+/** @type {'summary' | 'full' | null} */
+let wanted = null // the next read to make; `full` outranks `summary`
 
 function number(value, fallback) {
   const n = parseFloat(value ?? '')
@@ -28,9 +30,27 @@ function number(value, fallback) {
 // Read the breakdown again. `summary` is Claude Code's local estimate and sends
 // nothing; `full` counts with the token-count API, as /context does. Calls that
 // overlap fold into one more read, so a burst of measurements costs two at most.
-async function refresh($, detail = 'summary') {
-  if (busy) { again = true; return }
-  busy = true
+// A `full` asked while a read runs is never lost to a `summary`: it outranks
+// it, and the caller's promise settles once the full count is in.
+function refresh($, detail = 'summary') {
+  if (wanted !== 'full') wanted = detail === 'full' ? 'full' : 'summary'
+  running ??= drain($).finally(() => { running = null })
+  return running
+}
+
+async function drain($) {
+  let didFull = false
+  while (wanted) {
+    const detail = wanted
+    wanted = null
+    // A measurement queued behind a full count would only throw the count away
+    if (detail === 'summary' && didFull) continue
+    await readOnce($, detail)
+    didFull ||= detail === 'full'
+  }
+}
+
+async function readOnce($, detail) {
   try {
     const usage = await $.session.usage({ breakdown: detail })
     context = usage.context
@@ -40,11 +60,8 @@ async function refresh($, detail = 'summary') {
   } catch {
     // An engine that refuses the breakdown: keep the plain fill, quietly
     try { context = (await $.session.usage()).context; breakdown = null } catch {}
-  } finally {
-    busy = false
   }
   $.ui.invalidate('ui.render')
-  if (again) { again = false; await refresh($) }
 }
 
 async function readBiggestResult($) {
@@ -90,15 +107,26 @@ export function biggestText(b) {
   return 'biggest: ' + b.name + (b.detail && b.approx ? ' (' + b.detail + ')' : '') + ' ' + tokensText(b) + ' · ' + b.share + '%'
 }
 
-// The text /context-budget prints
-function asText(s) {
+// The text /context-budget prints. A command's output is kept with the
+// session, off this machine while Remote Control is connected, so a path (a
+// memory file's, a tool result's file) goes in only when Claude Code says
+// the output stays here (`isPersistedOffBox: false`).
+export function asText(s, offBox = breakdown?.isPersistedOffBox !== false) {
   if (!s) return 'No context reading yet: send a message first.'
   const head = 'context ' + fmtTokens(s.used) + ' / ' + fmtTokens(s.window) + ' · ' + s.percent + '%'
   if (s.plain) return head + ' (this Claude Code gives no breakdown)'
   const lines = [head + (counted ? ' (counted)' : ' (Claude Code estimate)')]
   for (const g of s.groups) lines.push('  ' + g.label.padEnd(22) + fmtTokens(g.tokens).padStart(6))
-  if (s.biggest) lines.push((s.biggest.warn ? '⚠ ' : '') + biggestText(s.biggest))
+  if (s.biggest) lines.push((s.biggest.warn ? '⚠ ' : '') + biggestText(offBox ? withoutPaths(s.biggest) : s.biggest))
   return lines.join('\n')
+}
+
+// The biggest item, named without a path: a memory file by where it loads
+// from (`Project memory file`), a tool result by its tool alone
+export function withoutPaths(b) {
+  if (b.kind === 'memory') return { ...b, name: (b.detail ? b.detail + ' ' : '') + 'memory file' }
+  if (b.approx) return { ...b, detail: undefined }
+  return b
 }
 
 async function openPane($) {

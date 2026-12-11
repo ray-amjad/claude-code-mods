@@ -99,7 +99,7 @@ test('numbers and paths read short', async () => {
 const BAND = { plugin: 'context-budget-bar', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 150, scroll: { offset: 0, bodyRows: 10 } } } as any
 const PANE = { plugin: 'context-budget-bar', surface: 'terminal', component: 'Pane', requestId: 'context-budget', props: { title: 'Context budget', isFocused: true, bodyColumns: 70, placement: 'dock', scroll: { offset: 0, bodyRows: 40 } } } as any
 
-async function start($: any, on: any, opts: { breakdown?: any, refuse?: boolean, interactive?: boolean, messages?: any[] } = {}) {
+async function start($: any, on: any, opts: { breakdown?: any, refuse?: boolean, interactive?: boolean, messages?: any[], hold?: (detail: string) => Promise<void> | undefined } = {}) {
   mock.store(on, {})
   mock.env(on, {})
   const asked: any[] = []
@@ -111,8 +111,10 @@ async function start($: any, on: any, opts: { breakdown?: any, refuse?: boolean,
   on('ui.open', (_$: any, e: any) => { opened.push(e); return { value: { isPlaced: true } } as never })
   on('session.messages', () => ({ value: opts.messages ?? [] }) as never)
   on('command.run', () => ({ text: '' }) as never)
-  on('session.usage', (_$: any, e: any) => {
+  on('session.measure', (_$: any, e: any) => ({ changed: e.changed }) as never)
+  on('session.usage', async (_$: any, e: any) => {
     asked.push(e?.breakdown)
+    await opts.hold?.(e?.breakdown)
     if (e?.breakdown && opts.refuse) throw new Error('no breakdown here')
     const context: any = { tokens: 58_390, window: 1_000_000, percent: 6 }
     if (e?.breakdown && opts.breakdown !== null) context.breakdown = opts.breakdown ?? breakdown()
@@ -157,7 +159,9 @@ test('/context-budget opens the pane, which lists the biggest items; Count exact
   const s = await start($, on)
   const r: any = await $.command.run({ command: 'context-budget', args: '' } as any)
   expect(s.opened.map((o) => o.id)).toEqual(['context-budget'])
-  expect(String(r.text)).toContain('⚠ biggest: …/demo/budget/CLAUDE.md')
+  // No isPersistedOffBox: the output may be stored off the machine, so no path
+  expect(String(r.text)).toContain('⚠ biggest: Project memory file 8.2k')
+  expect(String(r.text)).not.toContain('demo/budget')
   const pane = await $.ui.mount(PANE)
   expect(await pane.find({ type: 'Text', text: /Biggest items/ } as any)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /MCP warehouse · 2 tools/ } as any)).toBeDefined()
@@ -185,4 +189,41 @@ test('interactive: the command and one reading', async ($: any, on) => {
   const s = await start($, on)
   expect(s.commands()).toBe(1)
   expect(s.asked).toEqual(['summary'])
+})
+
+test('/context-budget names the memory file by path only when its output stays on this machine', async ($: any, on) => {
+  await start($, on, { breakdown: breakdown({ isPersistedOffBox: false }) })
+  const r: any = await $.command.run({ command: 'context-budget', args: '' } as any)
+  expect(String(r.text)).toContain('⚠ biggest: …/demo/budget/CLAUDE.md 8.2k')
+})
+
+test('/context-budget leaves a tool result\'s file out while Remote Control keeps the output', async ($: any, on) => {
+  await start($, on, {
+    breakdown: breakdown({ isPersistedOffBox: true }),
+    messages: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: '1', tool: 'Read', input: { file_path: '/home/me/secret-client/notes.txt' }, text: 'x'.repeat(40_000) }] }],
+  })
+  const r: any = await $.command.run({ command: 'context-budget', args: '' } as any)
+  expect(String(r.text)).toContain('biggest: Read result ≈10k')
+  expect(String(r.text)).not.toContain('secret-client')
+  // The band is drawn here, not stored: it keeps the file
+  expect(await band($)).toContain('Read result (…/me/secret-client/notes.txt)')
+})
+
+test('Count exactly pressed while a measurement is being read still counts in full', async ($: any, on) => {
+  let release: () => void = () => {}
+  let holding = false
+  const s = await start($, on, { hold: (detail) => (holding && detail === 'summary' ? new Promise<void>((r) => { release = r }) : undefined) })
+  const pane = await $.ui.mount(PANE)
+  holding = true
+  // A measurement starts a summary read that has not answered yet
+  await $.session.measure({ context: { tokens: 60_000, window: 1_000_000 }, rateLimits: [], changed: ['context'] } as any)
+  expect(s.asked.at(-1)).toBe('summary')
+  holding = false
+  const press = pane.press({ key: 'count' })
+  release()
+  await press
+  expect(s.asked.at(-1)).toBe('full')
+  expect(await pane.find({ type: 'Text', text: /Counted with the token-count API/ } as any)).toBeDefined()
+  // and a summary queued behind it does not throw the count away
+  expect(s.asked.filter((d) => d === 'full').length).toBe(1)
 })
