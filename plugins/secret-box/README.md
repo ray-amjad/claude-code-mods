@@ -13,10 +13,33 @@ A key that reaches the conversation is in the transcript for good. It is sent to
 - **Placeholders on the way out.** Every tool result is scanned before Claude sees it. About 70 vendor key shapes (`sk_live_`, `ghp_`, `AKIA`, `xoxb-` and more), any key shaped like a short lowercase prefix and a long random body (`imp_` and 40 hex), passwords on CLI flags and in connection strings, base64 that decodes to a key, high-entropy tokens, every `.env` value with a secret name, and every value the mod already knows come back as placeholders. `cat .env` still shows `PORT=3000`.
 - **Placeholders on the way in.** A key you paste into the prompt by mistake is swapped for a placeholder before Claude reads it.
 - **Never committed.** `git add .env` and a `git commit` that would carry a `.env` file are refused, because a pushed key can't be taken back.
+- **A usage ledger.** Every tool call that was handed a real key is written down: which key, which tool, where it went (the host of any URL in the command, else the file or the command), which agent made it (main or a subagent's id) and when. A key sent to a host it has never been sent to before is flagged on the tool's row and in a toast. `/secrets ledger` opens the list.
 
 ![Using a key without seeing it: Claude writes the placeholder into a Bash command, the shell runs it with the real key, and Claude reads back length 27 and first 8 characters sk_test_](images/use.png)
 
 ![On the way out: cat .env shows PORT=3000 and placeholders for STRIPE_SECRET_KEY and DB_PASSWORD, echo of the password comes back as the placeholder, and a git commit with .env staged is refused](images/guard.png)
+
+## The usage ledger
+
+`/secrets ledger` opens a pane with every tool call this session that was handed a secret, newest first:
+
+```
+3 secret uses this session  ⚠ 1 to a new host
+
+14:02:31 STRIPE_SECRET_KEY → Bash · ⚠ localhost:4243 (new host) · main
+   $ curl -s -u [REDACTED-SECRET-3f9a1c2e]: http://localhost:4243/v1/balance
+14:02:10 STRIPE_SECRET_KEY → Bash · localhost:12111 · main
+   $ curl -s -u [REDACTED-SECRET-3f9a1c2e]: http://localhost:12111/v1/balance
+
+Hosts each key has gone to in this project
+STRIPE_SECRET_KEY localhost:12111, localhost:4243
+```
+
+- **Only calls that got the real value.** The entry is written where the placeholder is swapped for the key, so a call that kept the placeholder (`WebFetch`, a `git commit` message, any tool not in `restoreTools`) is not in it. A call another hook refused is listed as refused.
+- **The key by name.** A key from `.env` or from the box is shown by its variable name. Any other hidden value is shown by its placeholder.
+- **A new host.** The first host a key goes to in a project is taken as where it belongs. Any later, different host is flagged: `secret-box: ⚠ sent to a new host: STRIPE_SECRET_KEY → localhost:4243` on the tool's row and in a toast. The flag is a warning. The call has already run.
+- **No values.** The ledger keeps names, hosts, tools, agent ids, times and the command as Claude wrote it, with placeholders. Never a key.
+- **Where it lives.** This session's entries are in memory. At the end of each turn they are added to the mod's own store (a JSON file under your Claude Code config folder, not in the project), one ledger per project folder, keeping the newest 200 entries and the hosts each named key has gone to. So a host seen in an earlier session is not new. Placeholders change every session, so only named keys carry over.
 
 ## Install
 
@@ -82,6 +105,7 @@ Stripe object ids (`price_`, `prod_`, `cus_`, `pk_live_` and so on) are public a
 - The redaction is [transcript-redactor](../transcript-redactor), unchanged, in `hooks/redact.ts` and `hooks/detect.ts`. `register.jsx` calls its `redact` with secret-box's name and adds only what secret-box needs, so the two can't drift. Its hooks hide keys in your prompt, CLAUDE.md, tool results, `@` files, the engine's own attachments and subagent tasks, and put real values back into `Bash`, `Write` and `Edit`. A value restored into a command is hidden again if the command prints it.
 - Before a tool reads a `.env` file, a `tool.call` hook reads it too and gives every value whose name says secret (`KEY`, `TOKEN`, `SECRET`, `PASSWORD` and the like) to the vault. So even a weak value the detector would miss, like a word password, comes back as a placeholder.
 - A `tool.call` hook on `Bash` refuses `git add` of a `.env` file and runs `git diff --cached --name-only` before any `git commit`, in each repository the command's git calls run in: the one a `cd` or `pushd` earlier in the command moved to (`cd /path/to/repo && git commit` checks `/path/to/repo`), with any `-C` on top of it. A `cd` that may not have run (after `;`, `||` or a newline, inside an `if`, a loop, a subshell or `bash -c '...'`) has both directories checked, and one it can't work out (`cd -`, `popd`, `cd $(...)`) refuses the commit and says so. A relative `cd` is also checked in each `CDPATH` folder, and a `cd` path's `..` is taken off its text the way `cd` does it (`/a/link/..` is `/a`), unless it is `cd -P` (or after `set -P`), where git resolves the path as bash did. On Windows a Git Bash path like `/e/repo` is given to git as `E:/repo`. From a subfolder it still reads the whole index and the whole tree, since `git add -A` and `git commit -a` stage the whole tree. When git can't read a directory, the refusal names it. One that is in no repository at all is skipped when the command only names a commit in data: a quoted argument, `$'…'` string or heredoc given to `grep`, `rg`, `sed`, `awk`, `jq`, `echo`, `printf`, `cat`, `python`, `node`, `ruby`, `perl` or `php`, with its output not piped on, and nothing else in the command that could run what it wrote (only those programs and inert ones like `cd`, `ls`, `mkdir`, `head`; not `. ./x`, `sh x`, `./x`, `make`, `npm run`, `xargs`, `find`, `$x`). A `git commit` the shell runs (`bash -c '…'`, `sh <<EOF`, `$( )`, backticks) still refuses there, whatever the command did first, since it may have made the folder a repository (`git init`, a clone, an unzip). A directory that isn't there yet, or any other git failure, still refuses. It reads the command as the shell would, so `git -C` inside a quoted commit message is text, and `-C $W` uses a `W=...` set earlier in the same command (or `HOME`), checking every value `W` could hold there. A `-C` directory it can't work out, like a variable set in an earlier call, refuses the commit and says so. A `prompt.mention` hook refuses `@.env`, which would attach the raw file.
+- The ledger hears each call from the redactor itself: `redact.ts` takes an `onUse` callback and calls it with the placeholders it swapped in that call and the call as Claude wrote it, after the tool ran. `hooks/ledger.jsx` reads the hosts from the URLs in the command (or the `url`, `file_path` or `path` input), and saves to `$.store` on `turn.complete`. The callback can't block or change a call, and a failure in it is ignored.
 - Every hook that guards has a `.catch` that fails closed: if a scan breaks, the output is withheld or the call is refused.
 
 ## Limits
@@ -93,6 +117,7 @@ Stripe object ids (`price_`, `prod_`, `cus_`, `pk_live_` and so on) are public a
 - **No restore when publishing.** A command that runs `git commit` or `gh issue`, `gh pr` (and the like) gets no real values, so a commit message keeps the placeholder. A step that needs the key has to be its own command.
 - **Files Claude writes get the real value.** A placeholder in a file Claude writes with `Write` or `Edit` lands on disk as the key.
 - **A `.env` value under 8 characters** is hidden in `.env` reads, but not wherever else it turns up.
+- **The ledger sees URLs, not every network call.** A host is read from a URL written in the command. A script that reads the key from `.env` and calls an API itself (`node billing.js`) is listed by its command, with no host, and only when the command line itself carried a placeholder. A key the code reads from `.env` on its own never passes through a placeholder, so it is not in the ledger at all.
 - **The vault is memory only.** Placeholders from an earlier session mean nothing in a new one. The mod relearns `.env` at the start of each session, so those values are hidden again.
 - **Only the working directory's `.env` is learned** at session start. Other `.env` files are masked by name when they are read.
 - `claude -p` and SDK sessions get no `request_secret` tool, since there is no one to type into the box, until a surface attaches (the desktop app, an editor). Redaction and the `.env` guard still run there.
@@ -108,9 +133,9 @@ claude plugin test .
 node --experimental-strip-types tests/detect.test.mts
 ```
 
-`tests/secret-box.test.ts` covers the guard, `.env` values and the round trip from placeholder to value. `tests/request-secret.test.ts` covers the box: saving to `.env` or `.env.local`, refusing a path, a trailing dot or a git-tracked file in `file`, and letting go of a request that failed, timed out or was overtaken. `tests/detect.test.mts` is transcript-redactor's detector test: 193 values that must be hidden and 115 that must be kept.
+`tests/ledger.test.ts` covers the usage ledger: hosts read from commands, a second host flagged on the row and in the pane, a subagent's id, a call that kept its placeholder left out, and the store carrying hosts into the next session with no value in it. `tests/secret-box.test.ts` covers the guard, `.env` values and the round trip from placeholder to value. `tests/request-secret.test.ts` covers the box: saving to `.env` or `.env.local`, refusing a path, a trailing dot or a git-tracked file in `file`, and letting go of a request that failed, timed out or was overtaken. `tests/detect.test.mts` is transcript-redactor's detector test: 193 values that must be hidden and 115 that must be kept.
 
-Tested with Claude Code 2.1.323.
+Tested with Claude Code 2.1.323. The usage ledger is tested with 2.1.341.
 
 ## Original redactor contributions
 
