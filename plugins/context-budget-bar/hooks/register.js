@@ -208,7 +208,7 @@ export function register(on) {
     return /** @type {import('claude-code').RenderElement} */ (h(Box, { flexDirection: 'column' },
       ...lines,
       h(Box, { flexDirection: 'row', gap: 1, marginTop: 1 },
-        h(Button, { key: 'count', label: 'Count exactly', hotkey: 'c', onPress: () => refresh($, 'full') }),
+        h(Button, { key: 'count', label: 'Count exactly', hotkey: 'c', autoFocus: true, onPress: () => refresh($, 'full') }),
         h(Button, { key: 'close', label: 'Close', hotkey: 'x', role: 'dismiss', onPress: () => $.ui.close({ id: PANE }) }))))
   })
 }
