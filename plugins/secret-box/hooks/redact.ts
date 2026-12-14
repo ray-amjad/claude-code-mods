@@ -88,8 +88,41 @@ const POWERSHELL_ACTIVE = /[,@\u2018-\u201E]/
 const SHELLS = new Set(['Bash', 'PowerShell'])
 // A PowerShell command with its ` line breaks joined and a lone --% (stop
 // parsing) dropped, as the program it starts sees them. For matching only.
-export const psPlain = (command: string): string =>
-  command.replace(/`\r?\n/g, ' ').replace(/(^|\s)--%(?=\s|$)/g, '$1')
+// A --% inside quotes is part of that string (a folder named "Repo --% prod")
+// and is kept, so the guard reads the same path git is given.
+const PS_DOUBLE = /["\u201C\u201D\u201E]/
+const PS_SINGLE = /['\u2018\u2019\u201A\u201B]/
+export const psPlain = (command: string): string => {
+  const s = command.replace(/`\r?\n/g, ' ')
+  let out = ''
+  let quote: 'double' | 'single' | null = null
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (quote === 'double') {
+      out += c
+      if (c === '`' && i + 1 < s.length) out += s[++i]
+      else if (PS_DOUBLE.test(c)) quote = null
+      continue
+    }
+    if (quote === 'single') {
+      out += c
+      if (PS_SINGLE.test(c)) quote = null
+      continue
+    }
+    if (c === '`' && i + 1 < s.length) {
+      out += c + s[++i]
+      continue
+    }
+    if (PS_DOUBLE.test(c)) quote = 'double'
+    else if (PS_SINGLE.test(c)) quote = 'single'
+    else if (c === '-' && s.startsWith('--%', i) && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) {
+      i += 2
+      continue
+    }
+    out += c
+  }
+  return out
+}
 
 // @-mentioned files the engine attaches as media or a page reference, never
 // as text. When one is too large for $.fs.read it holds no text to check.

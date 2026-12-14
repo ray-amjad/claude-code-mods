@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { fromMsys, isAbsolute, isEnvFile, isNotARepo, lexical, withoutData } from '../hooks/commit-guard'
 import { isNotFound, WAITS } from '../hooks/register'
+import { psPlain } from '../hooks/redact'
 
 // Fake keys, built at run time so no key-shaped string sits in the repo
 const STRIPE = 'sk_' + 'live_' + 'A1b2C3d4E5f6G7h8J9k0L1m2'
@@ -1152,6 +1153,29 @@ test('PowerShell: --% inside a quoted -C path is kept', async ($, on) => {
   gitStub(on, { argvs })
   await call($, { tool: 'PowerShell', command: 'git -C "C:\\Work\\Q2--%Review" commit -m wip' })
   expect(argvs.some(a => a.includes('C:/Work/Q2--%Review'))).toBe(true)
+})
+
+for (const [command, path] of [
+  ['git -C "C:\\Repo --% prod" commit -m x', 'C:/Repo --% prod'],
+  ["git -C 'C:\\Repo --% prod' commit -m x", 'C:/Repo --% prod'],
+]) {
+  test(`PowerShell: a lone --% inside a quoted -C path is kept (${command})`, async ($, on) => {
+    const argvs: string[][] = []
+    gitStub(on, { argvs })
+    await call($, { tool: 'PowerShell', command })
+    expect(argvs.some(a => a.includes(path))).toBe(true)
+    expect(argvs.some(a => a.includes('C:/Repo  prod'))).toBe(false)
+  })
+}
+
+test('psPlain: drops a lone --% only outside quotes', () => {
+  expect(psPlain('git --% add .env')).toBe('git  add .env')
+  expect(psPlain('git -C "a --% b" commit')).toBe('git -C "a --% b" commit')
+  expect(psPlain("git -C 'a --% b' commit")).toBe("git -C 'a --% b' commit")
+  expect(psPlain("git -C 'it''s --% b' commit")).toBe("git -C 'it''s --% b' commit")
+  expect(psPlain('git -C "a `" --% b" commit')).toBe('git -C "a `" --% b" commit')
+  expect(psPlain('git -C "a" --% commit')).toBe('git -C "a"  commit')
+  expect(psPlain('git `\n--% add .env')).toBe('git   add .env')
 })
 
 test('PowerShell: CD in capitals is followed like cd', async ($, on) => {
