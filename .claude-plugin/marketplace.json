@@ -44,7 +44,7 @@
       "name": "diagram-pane",
       "source": "./plugins/diagram-pane",
       "description": "A side pane that pins every diagram Claude draws, keeps a live map of the work, and lets you go into boxes and change them",
-      "version": "0.2.7",
+      "version": "0.3.0",
       "author": {
         "name": "Ray Amjad"
       },
