@@ -1184,6 +1184,9 @@ test('psPlain: drops a lone --% only outside quotes', () => {
   // a#b is a word, not a comment; a --% in a comment stays
   expect(psPlain("echo a#b'c --% d'")).toBe("echo a#b'c --% d'")
   expect(psPlain('git status # --% x')).toBe('git status # --% x')
+  // A ` at the end of a comment is text: the next line is still a command (Codex round 2)
+  expect(psPlain('# note`\ngit --% commit -m x')).toBe('# note`\ngit  commit -m x')
+  expect(psPlain('# note`\r\ngit --% commit -m x')).toBe('# note`\r\ngit  commit -m x')
 })
 
 test('PowerShell: CD in capitals is followed like cd', async ($, on) => {
@@ -1233,7 +1236,7 @@ for (const command of ["& 'git.exe' status", '& "C:\\Program Files\\Git\\cmd\\gi
   })
 }
 
-for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'git --% add .env', "# don't stage it\ngit --% add .env"]) {
+for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'git --% add .env', "# don't stage it\ngit --% add .env", '# note`\ngit --% add .env']) {
   test(`PowerShell: ${JSON.stringify(command)} is refused`, async ($, on) => {
     stubs(on)
     expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(true)

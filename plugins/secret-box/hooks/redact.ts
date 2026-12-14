@@ -94,9 +94,12 @@ const SHELLS = new Set(['Bash', 'PowerShell'])
 const PS_DOUBLE = /["\u201C\u201D\u201E]/
 const PS_SINGLE = /['\u2018\u2019\u201A\u201B]/
 export const psPlain = (command: string): string => {
-  const s = command.replace(/`\r?\n/g, ' ')
+  // ` line breaks are joined as the scan goes, not first: in a # comment a
+  // ` is plain text, and the line break after it still ends the comment
+  const s = command
   let out = ''
   let quote: 'double' | 'single' | null = null
+  const lineBreakAt = (i: number): number => (s[i] === '\n' ? 1 : s[i] === '\r' && s[i + 1] === '\n' ? 2 : 0)
   // Copies s from i up to and including the end marker (or to the end), and
   // returns the index of the last character copied
   const copyTo = (i: number, end: number): number => {
@@ -106,6 +109,12 @@ export const psPlain = (command: string): string => {
   }
   for (let i = 0; i < s.length; i++) {
     const c = s[i]
+    const joined = c === '`' ? lineBreakAt(i + 1) : 0
+    if (joined) {
+      out += ' '
+      i += joined
+      continue
+    }
     if (quote === 'double') {
       out += c
       if (c === '`' && i + 1 < s.length) out += s[++i]
