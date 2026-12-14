@@ -95,6 +95,15 @@ export function expandable(command, isPowerShell) {
     const c = command[i]
     const wasWordStart = atWordStart
     atWordStart = !inDouble && /[\s;&|()]/.test(c)
+    // An escaped newline is a line continuation: the shell drops both, so the
+    // next character starts a word exactly when the one before the escape did
+    if (c === escape && (command[i + 1] === '\n' || (command[i + 1] === '\r' && command[i + 2] === '\n'))) {
+      const n = command[i + 1] === '\r' ? 2 : 1
+      out += ' '.repeat(n + 1)
+      i += n
+      atWordStart = wasWordStart
+      continue
+    }
     if (c === escape) { i++; out += '  '; atWordStart = false; continue }
     if (c === '"') { inDouble = !inDouble; out += c; continue }
     // A comment expands nothing, and a quote in it (# don't) opens no string.
