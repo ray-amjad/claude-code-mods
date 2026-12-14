@@ -89,13 +89,21 @@ const SHELLS = new Set(['Bash', 'PowerShell'])
 // A PowerShell command with its ` line breaks joined and a lone --% (stop
 // parsing) dropped, as the program it starts sees them. For matching only.
 // A --% inside quotes is part of that string (a folder named "Repo --% prod")
-// and is kept, so the guard reads the same path git is given.
+// and is kept, so the guard reads the same path git is given. Comments and
+// here-strings are copied as they are.
 const PS_DOUBLE = /["\u201C\u201D\u201E]/
 const PS_SINGLE = /['\u2018\u2019\u201A\u201B]/
 export const psPlain = (command: string): string => {
   const s = command.replace(/`\r?\n/g, ' ')
   let out = ''
   let quote: 'double' | 'single' | null = null
+  // Copies s from i up to and including the end marker (or to the end), and
+  // returns the index of the last character copied
+  const copyTo = (i: number, end: number): number => {
+    const last = end < 0 ? s.length - 1 : end
+    out += s.slice(i, last + 1)
+    return last
+  }
   for (let i = 0; i < s.length; i++) {
     const c = s[i]
     if (quote === 'double') {
@@ -111,6 +119,27 @@ export const psPlain = (command: string): string => {
     }
     if (c === '`' && i + 1 < s.length) {
       out += c + s[++i]
+      continue
+    }
+    const tokenStart = i === 0 || /[\s;|&(){}]/.test(s[i - 1])
+    // Comments and here-strings hold text, not syntax: a quote in them
+    // (# don't) opens no string, and a --% in them stays
+    if (c === '<' && s[i + 1] === '#') {
+      const close = s.indexOf('#>', i + 2)
+      i = copyTo(i, close < 0 ? -1 : close + 1)
+      continue
+    }
+    if (c === '#' && tokenStart) {
+      const newline = s.indexOf('\n', i)
+      i = copyTo(i, newline < 0 ? -1 : newline - 1)
+      continue
+    }
+    const here = c === '@' ? /^@(["'“”„‘’‚‛])[ \t]*\r?\n/.exec(s.slice(i)) : null
+    if (here) {
+      const closer = PS_DOUBLE.test(here[1]) ? /\n[ \t]*["“”„]@/g : /\n[ \t]*['‘’‚‛]@/g
+      closer.lastIndex = i + here[0].length - 1
+      const m = closer.exec(s)
+      i = copyTo(i, m ? m.index + m[0].length - 1 : -1)
       continue
     }
     if (PS_DOUBLE.test(c)) quote = 'double'
