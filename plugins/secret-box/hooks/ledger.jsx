@@ -96,8 +96,9 @@ export function expandable(command, isPowerShell) {
     const wasWordStart = atWordStart
     atWordStart = !inDouble && /[\s;&|()]/.test(c)
     // An escaped newline is a line continuation: the shell drops both, so the
-    // next character starts a word exactly when the one before the escape did
-    if (c === escape && (command[i + 1] === '\n' || (command[i + 1] === '\r' && command[i + 2] === '\n'))) {
+    // next character starts a word exactly when the one before the escape did.
+    // PowerShell takes `<CR><LF> as one too; bash does not (\<CR> escapes the CR)
+    if (c === escape && (command[i + 1] === '\n' || (isPowerShell && command[i + 1] === '\r' && command[i + 2] === '\n'))) {
       const n = command[i + 1] === '\r' ? 2 : 1
       out += ' '.repeat(n + 1)
       i += n
