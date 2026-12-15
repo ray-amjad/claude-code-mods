@@ -18,7 +18,7 @@ It never sends anything to Claude itself. The band, the pane and the toast are f
 
 ## What's new in 0.3.0
 
-- It never writes over a memory that changed while it was dreaming. Another session's memory-fork, or Claude saving a memory, can change the folder mid-dream. That file is left as the other writer left it, and the pane says `kept`.
+- It never writes over a memory that changed while it was dreaming. Another session, or Claude saving a memory, can change the folder mid-dream. That file is left as the other writer left it, and the pane says `kept`.
 - Two sessions never dream over one folder at once. The first takes a claim in the mod's store; the other skips.
 - Removals and the undo's backup moves use `$.fs.remove` and `$.fs.rename`. The `rm`, `mv` and PowerShell commands for them are gone.
 - Needs Claude Code 2.1.333 or later.
@@ -113,7 +113,7 @@ They do different jobs: auto-dream is a slow pass across many sessions, dream-pa
 - The fork is judging, so expect the odd merge you disagree with. The backup and `/dream undo` are there for that.
 - On compaction the dream isn't awaited. In testing the fork still saw the full conversation, but that is timing, not a guarantee.
 - The pane's history lives in memory and resets when the mod reloads. The backups stay on disk.
-- Compare-and-set holds against other writers that use it (memory-fork, another dream pass). A plain write by a tool or an editor between the check and the write can still be overwritten.
+- Compare-and-set holds against other writers that use it (another dream pass, say). A plain write by a tool or an editor between the check and the write can still be overwritten.
 - `/dream undo` puts the backup back as it was, over anything saved since the dream.
 - Source checking only works for memories with an `originSessionId` whose transcript still exists. Claude Code adds that id to the memories it saves; older or hand-written ones have none, and the fork judges those from the text alone.
 - A fork needs a response from this session to fork. Typed as the very first prompt, `/dream` falls back to Sonnet with the files and the evidence, but not the conversation.
