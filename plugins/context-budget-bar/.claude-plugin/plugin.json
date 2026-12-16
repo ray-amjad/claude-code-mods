@@ -1,0 +1,12 @@
+{
+  "name": "context-budget-bar",
+  "version": "0.1.0",
+  "description": "One stacked bar above the prompt: what the context window is made of, and a pane of the biggest items",
+  "author": {
+    "name": "Ray Amjad",
+    "url": "https://github.com/ray-amjad"
+  },
+  "repository": "https://github.com/ray-amjad/claude-code-mods/tree/main/plugins/context-budget-bar",
+  "license": "MIT",
+  "engines": { "claude-code": ">=2.1.341" }
+}
