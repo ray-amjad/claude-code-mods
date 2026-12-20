@@ -31,6 +31,16 @@
       "license": "MIT"
     },
     {
+      "name": "context-budget-bar",
+      "source": "./plugins/context-budget-bar",
+      "description": "One stacked bar above the prompt: what the context window is made of, and a pane of the biggest items",
+      "version": "0.1.0",
+      "author": {
+        "name": "Ray Amjad"
+      },
+      "license": "MIT"
+    },
+    {
       "name": "decision-tree",
       "source": "./plugins/decision-tree",
       "description": "When Claude ends a reply with a question, explains the choice in a side pane and lets you explore any option, or your own, in a real forked session",
