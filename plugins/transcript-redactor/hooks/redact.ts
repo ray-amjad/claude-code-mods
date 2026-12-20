@@ -96,8 +96,79 @@ const POWERSHELL_ACTIVE = /[,@\u2018-\u201E]/
 const SHELLS = new Set(['Bash', 'PowerShell'])
 // A PowerShell command with its ` line breaks joined and a lone --% (stop
 // parsing) dropped, as the program it starts sees them. For matching only.
-export const psPlain = (command: string): string =>
-  command.replace(/`\r?\n/g, ' ').replace(/(^|\s)--%(?=\s|$)/g, '$1')
+// A --% inside quotes is part of that string (a folder named "Repo --% prod")
+// and is kept, so the guard reads the same path git is given. Comments and
+// here-strings are copied as they are.
+const PS_DOUBLE = /["\u201C\u201D\u201E]/
+const PS_SINGLE = /['\u2018\u2019\u201A\u201B]/
+export const psPlain = (command: string): string => {
+  // ` line breaks are joined as the scan goes, not first: in a # comment a
+  // ` is plain text, and the line break after it still ends the comment
+  const s = command
+  let out = ''
+  let quote: 'double' | 'single' | null = null
+  const lineBreakAt = (i: number): number => (s[i] === '\n' ? 1 : s[i] === '\r' && s[i + 1] === '\n' ? 2 : 0)
+  // Copies s from i up to and including the end marker (or to the end), and
+  // returns the index of the last character copied
+  const copyTo = (i: number, end: number): number => {
+    const last = end < 0 ? s.length - 1 : end
+    out += s.slice(i, last + 1)
+    return last
+  }
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    const joined = c === '`' ? lineBreakAt(i + 1) : 0
+    if (joined) {
+      out += ' '
+      i += joined
+      continue
+    }
+    if (quote === 'double') {
+      out += c
+      if (c === '`' && i + 1 < s.length) out += s[++i]
+      else if (PS_DOUBLE.test(c)) quote = null
+      continue
+    }
+    if (quote === 'single') {
+      out += c
+      if (PS_SINGLE.test(c)) quote = null
+      continue
+    }
+    if (c === '`' && i + 1 < s.length) {
+      out += c + s[++i]
+      continue
+    }
+    const tokenStart = i === 0 || /[\s;|&(){}]/.test(s[i - 1])
+    // Comments and here-strings hold text, not syntax: a quote in them
+    // (# don't) opens no string, and a --% in them stays
+    if (c === '<' && s[i + 1] === '#') {
+      const close = s.indexOf('#>', i + 2)
+      i = copyTo(i, close < 0 ? -1 : close + 1)
+      continue
+    }
+    if (c === '#' && tokenStart) {
+      const newline = s.indexOf('\n', i)
+      i = copyTo(i, newline < 0 ? -1 : newline - 1)
+      continue
+    }
+    const here = c === '@' ? /^@(["'“”„‘’‚‛])[ \t]*\r?\n/.exec(s.slice(i)) : null
+    if (here) {
+      const closer = PS_DOUBLE.test(here[1]) ? /\n[ \t]*["“”„]@/g : /\n[ \t]*['‘’‚‛]@/g
+      closer.lastIndex = i + here[0].length - 1
+      const m = closer.exec(s)
+      i = copyTo(i, m ? m.index + m[0].length - 1 : -1)
+      continue
+    }
+    if (PS_DOUBLE.test(c)) quote = 'double'
+    else if (PS_SINGLE.test(c)) quote = 'single'
+    else if (c === '-' && s.startsWith('--%', i) && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) {
+      i += 2
+      continue
+    }
+    out += c
+  }
+  return out
+}
 
 // @-mentioned files the engine attaches as media or a page reference, never
 // as text. When one is too large for $.fs.read it holds no text to check.

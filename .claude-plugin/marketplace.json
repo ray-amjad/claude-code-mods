@@ -7,7 +7,7 @@
   },
   "metadata": {
     "description": "Ray Amjad's Claude Code mods: panes, bands, prompt guards and memory tools, each one installable on its own.",
-    "version": "2.3.0"
+    "version": "2.4.0"
   },
   "plugins": [
     {
@@ -31,10 +31,20 @@
       "license": "MIT"
     },
     {
+      "name": "context-budget-bar",
+      "source": "./plugins/context-budget-bar",
+      "description": "One stacked bar above the prompt: what the context window is made of, and a pane of the biggest items",
+      "version": "0.1.0",
+      "author": {
+        "name": "Ray Amjad"
+      },
+      "license": "MIT"
+    },
+    {
       "name": "decision-tree",
       "source": "./plugins/decision-tree",
       "description": "When Claude ends a reply with a question, explains the choice in a side pane and lets you explore any option, or your own, in a real forked session",
-      "version": "0.2.4",
+      "version": "0.3.1",
       "author": {
         "name": "Ray Amjad"
       },
@@ -44,7 +54,7 @@
       "name": "diagram-pane",
       "source": "./plugins/diagram-pane",
       "description": "A side pane that pins every diagram Claude draws, keeps a live map of the work, and lets you go into boxes and change them",
-      "version": "0.2.7",
+      "version": "0.3.0",
       "author": {
         "name": "Ray Amjad"
       },
@@ -71,20 +81,10 @@
       "license": "MIT"
     },
     {
-      "name": "memory-fork",
-      "source": "./plugins/memory-fork",
-      "description": "After each turn Haiku decides whether memory needs a change; a tool-less fork of the session drafts it and the mod writes it, with a band and a pane showing what changed",
-      "version": "0.4.0",
-      "author": {
-        "name": "Ray Amjad"
-      },
-      "license": "MIT"
-    },
-    {
       "name": "prompt-bouncer",
       "source": "./plugins/prompt-bouncer",
       "description": "Bounces vague prompts before Claude sees them, and suggests the project's own term",
-      "version": "0.1.3",
+      "version": "0.2.1",
       "author": {
         "name": "Ray Amjad"
       },
@@ -104,7 +104,7 @@
       "name": "transcript-redactor",
       "source": "./plugins/transcript-redactor",
       "description": "Keeps secrets and email addresses out of the session transcript: swaps each one for a stable placeholder on the way in, and puts the real value back on the way into a tool call",
-      "version": "0.5.5",
+      "version": "0.5.6",
       "author": {
         "name": "Ray Amjad"
       },

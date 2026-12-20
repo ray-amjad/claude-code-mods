@@ -24,12 +24,12 @@ Answer `y` to add the marketplace, then pick a scope. Or add the marketplace onc
 | Mod | What it does |
 | --- | --- |
 | [cache-clock](plugins/cache-clock) | A one-line band above the prompt: context used, and a countdown until the prompt cache goes cold. |
+| [context-budget-bar](plugins/context-budget-bar) | One stacked bar above the prompt: what the context window is made of (system prompt, tools, MCP, memory, skills, tool output, messages), with a warning for the single biggest item and a pane that lists them. |
 | [chief-of-staff-board](plugins/chief-of-staff-board) | A side pane for a coordinator session: what is waiting on you, ready for review, in flight and handled, drawn from a JSON file your coordinator agent keeps current. |
 | [decision-tree](plugins/decision-tree) | When Claude ends a reply with a question, explains the choice in a side pane and lets you explore any option, or your own, in a real forked session. |
-| [diagram-pane](plugins/diagram-pane) | A side pane that pins every diagram Claude draws, keeps a live map of the work, and lets you go into boxes and change them. |
+| [diagram-pane](plugins/diagram-pane) | A side pane that pins every diagram Claude draws, keeps a live map of the work (with a tab per subagent, drawn by that agent), and lets you go into boxes and change them. |
 | [dream-pass](plugins/dream-pass) | A dreaming pass over Claude's memory folder: merges duplicates, rewrites stale entries, removes dead ones and tidies MEMORY.md, with a backup and undo. |
 | [jev-skill-suggestion](plugins/jev-skill-suggestion) | Scores every skill against your prompt with TypeSafe Jev as you type. Observe, block or steer which skill loads. |
-| [memory-fork](plugins/memory-fork) | Keeps auto-memory up to date in the background: after each turn Haiku decides whether memory needs a change, and a tool-less fork of the session drafts it. |
 | [prompt-bouncer](plugins/prompt-bouncer) | Bounces vague prompts before Claude sees them, and suggests the project's own term. |
 | [secret-box](plugins/secret-box) | Claude uses a secret without seeing it: a masked box saves keys to `.env`, Claude gets a placeholder, committing `.env` is refused, and a ledger lists every tool call that used a key and flags a host it has not gone to before. |
 | [transcript-redactor](plugins/transcript-redactor) | Keeps secrets out of the session transcript: each one becomes a stable placeholder, and the real value goes back in on the way into a tool call. |
