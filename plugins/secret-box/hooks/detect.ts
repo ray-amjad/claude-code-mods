@@ -778,11 +778,12 @@ const BOUNDARY = /Content-Type:[ \t]*multipart\/[^\n]*?(?:\r?\n[ \t][^\n]*?)?\bb
 // The generic scan. A slash-bearing base64 run (an AWS secret, `openssl rand
 // -base64`) is judged whole first; anything else is cut into candidate
 // tokens. `/` and `.` are left out of a candidate on purpose: with them in,
-// every long file path becomes one. A token never starts inside a `%XX`
-// escape, and `=` only counts as padding when nothing follows it.
+// every long file path becomes one. A token never starts inside a `%XX` or
+// JSON/JS escape, and `=` only counts as padding when nothing follows it.
+const NOT_IN_ESCAPE = String.raw`(?<!\\(?=[nrtfbv])|\\(?=u[0-9A-Fa-f]{4})|\\u[0-9A-Fa-f]{0,3})`
 const CAND_BODY = String.raw`[A-Za-z0-9+_-]{12,200}(?:={1,2}(?![A-Za-z0-9=]))?`
-const CANDIDATE_SRC = String.raw`(?<=%[0-9A-Fa-f]{2})(?<!%25)${CAND_BODY}|(?<=%25[0-9A-Fa-f]{2})${CAND_BODY}|(?<!%[0-9A-Fa-f]?|%25[0-9A-Fa-f]?)${CAND_BODY}`
-const SLASHED_SRC = String.raw`(?<![A-Za-z0-9+/_.%~-])[A-Za-z0-9+/]{20,300}={0,2}(?![A-Za-z0-9+/=_.%~-])`
+const CANDIDATE_SRC = String.raw`${NOT_IN_ESCAPE}(?<=%[0-9A-Fa-f]{2})(?<!%25)${CAND_BODY}|${NOT_IN_ESCAPE}(?<=%25[0-9A-Fa-f]{2})${CAND_BODY}|${NOT_IN_ESCAPE}(?<!%[0-9A-Fa-f]?|%25[0-9A-Fa-f]?)${CAND_BODY}`
+const SLASHED_SRC = String.raw`${NOT_IN_ESCAPE}(?:(?<=${ESC})|(?<![A-Za-z0-9+/_.%~-]))[A-Za-z0-9+/]{20,300}={0,2}(?![A-Za-z0-9+/=_.%~-])`
 const CANDIDATE = new RegExp(CANDIDATE_SRC, 'g')
 const SCAN = new RegExp(`(${SLASHED_SRC})|${CANDIDATE_SRC}`, 'g')
 
