@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { fromMsys, isAbsolute, isEnvFile, isNotARepo, lexical, withoutData } from '../hooks/commit-guard'
 import { isNotFound, WAITS } from '../hooks/register'
+import { psPlain } from '../hooks/redact'
 
 // Fake keys, built at run time so no key-shaped string sits in the repo
 const STRIPE = 'sk_' + 'live_' + 'A1b2C3d4E5f6G7h8J9k0L1m2'
@@ -1154,6 +1155,40 @@ test('PowerShell: --% inside a quoted -C path is kept', async ($, on) => {
   expect(argvs.some(a => a.includes('C:/Work/Q2--%Review'))).toBe(true)
 })
 
+for (const [command, path] of [
+  ['git -C "C:\\Repo --% prod" commit -m x', 'C:/Repo --% prod'],
+  ["git -C 'C:\\Repo --% prod' commit -m x", 'C:/Repo --% prod'],
+]) {
+  test(`PowerShell: a lone --% inside a quoted -C path is kept (${command})`, async ($, on) => {
+    const argvs: string[][] = []
+    gitStub(on, { argvs })
+    await call($, { tool: 'PowerShell', command })
+    expect(argvs.some(a => a.includes(path))).toBe(true)
+    expect(argvs.some(a => a.includes('C:/Repo  prod'))).toBe(false)
+  })
+}
+
+test('psPlain: drops a lone --% only outside quotes', () => {
+  expect(psPlain('git --% add .env')).toBe('git  add .env')
+  expect(psPlain('git -C "a --% b" commit')).toBe('git -C "a --% b" commit')
+  expect(psPlain("git -C 'a --% b' commit")).toBe("git -C 'a --% b' commit")
+  expect(psPlain("git -C 'it''s --% b' commit")).toBe("git -C 'it''s --% b' commit")
+  expect(psPlain('git -C "a `" --% b" commit')).toBe('git -C "a `" --% b" commit')
+  expect(psPlain('git -C "a" --% commit')).toBe('git -C "a"  commit')
+  expect(psPlain('git `\n--% add .env')).toBe('git   add .env')
+  // A quote in a comment or a here-string opens no string (Codex round 2)
+  expect(psPlain("# don't publish\ngit --% commit -m x")).toBe("# don't publish\ngit  commit -m x")
+  expect(psPlain("<# don't #> git --% commit -m x")).toBe("<# don't #> git  commit -m x")
+  expect(psPlain("$m = @'\nit's done\n'@\ngit --% commit -m $m")).toBe("$m = @'\nit's done\n'@\ngit  commit -m $m")
+  expect(psPlain('$m = @"\nsay "hi"\n"@\ngit --% commit -m $m')).toBe('$m = @"\nsay "hi"\n"@\ngit  commit -m $m')
+  // a#b is a word, not a comment; a --% in a comment stays
+  expect(psPlain("echo a#b'c --% d'")).toBe("echo a#b'c --% d'")
+  expect(psPlain('git status # --% x')).toBe('git status # --% x')
+  // A ` at the end of a comment is text: the next line is still a command (Codex round 2)
+  expect(psPlain('# note`\ngit --% commit -m x')).toBe('# note`\ngit  commit -m x')
+  expect(psPlain('# note`\r\ngit --% commit -m x')).toBe('# note`\r\ngit  commit -m x')
+})
+
 test('PowerShell: CD in capitals is followed like cd', async ($, on) => {
   const argvs: string[][] = []
   gitStub(on, { argvs })
@@ -1201,7 +1236,7 @@ for (const command of ["& 'git.exe' status", '& "C:\\Program Files\\Git\\cmd\\gi
   })
 }
 
-for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'git --% add .env']) {
+for (const command of ['Git add .env', 'git `\nadd .env', 'GIT.EXE add .env', 'git --% add .env', "# don't stage it\ngit --% add .env", '# note`\ngit --% add .env']) {
   test(`PowerShell: ${JSON.stringify(command)} is refused`, async ($, on) => {
     stubs(on)
     expect(Boolean((await call($, { tool: 'PowerShell', command })).deny)).toBe(true)
