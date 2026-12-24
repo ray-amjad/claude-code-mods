@@ -1,6 +1,6 @@
 {
   "name": "secret-box",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Claude can use a secret without seeing it: a masked box saves keys to .env and gives Claude a placeholder, every key a tool prints comes back as a placeholder, committing .env is refused, and a ledger lists every tool call that used a key and flags a new host",
   "author": {
     "name": "Ray Amjad",

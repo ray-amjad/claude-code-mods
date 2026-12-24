@@ -10,7 +10,8 @@
 // key is built at run time from a prefix in pieces and a seeded random body,
 // so the run is the same every time. The number after each section heading
 // is the audit finding it covers.
-import { makeConfig, scrubSecrets, scrubPii, restore, mint, walk, escapeLiteralTags } from '../hooks/detect.ts'
+import { createHash } from 'node:crypto'
+import { keepSecret, makeConfig, scrubSecrets, scrubPii, restore, mint, walk, escapeLiteralTags } from '../hooks/detect.ts'
 
 const cfg = makeConfig({})
 const piiCfg = makeConfig({ pii: true })
@@ -724,6 +725,57 @@ const genPw = (n: number): string => mixed(n, B62 + '!#$%&*()-_=+[]{}<>:?', [LOW
   hide('mcp tool, random tool is still hidden', `mcp__jira__${key}`, key)
 }
 
+// New cases go here, at the end, and take no values from the seeded
+// generator, so the fakes above stay the same.
+
+// #65. The Claude Code desktop app's session ids, `local_<uuid>`, are kept
+// beside a session-id name; under a key name they are still hidden.
+{
+  const local = (): string => `local_${crypto.randomUUID()}`
+  keep('#65 desktop session id, json', `"sessionId": "${local()}",`)
+  keep('#65 desktop session id, transcript line', `{"sessionId":"${local()}","type":"user"}`)
+  keep('#65 desktop session id, yaml', `session_id: ${local()}`)
+  const asKey = local()
+  for (const [i, wrap] of [(x: string) => `{"cookies":{"sessionId":"${x}"}}`, (x: string) => `{"cookies":{"theme":"${'dark '.repeat(600)}","sessionId":"${x}"}}`, (x: string) => `{"cookies":{"theme":"dark]mode}","sessionId":"${x}"}}`, (x: string) => `Cookie:\r\n sessionId=${x}`, (x: string) => `cookies:\n  sessionId: ${x}`, (x: string) => `{"cookieContainerForDesktopSession":{"sessionId":"${x}"}}`, (x: string) => `{"cookie-jar":{"sessionId":"${x}"}}`, (x: string) => `go to /chat?sessionId=${x}`].entries()) {
+    const value = 'local_7Ab3c9d1-4e5F-4a6b-8c7D-' + createHash('sha256').update(`cookie${i}`).digest('hex').slice(0, 12)
+    hide(`#65 local_<uuid> as a cookie or in a URL ${i}`, wrap(value), value.slice(6))
+  }
+  keep('#65 desktop session id before a cookie', `{"sessionId":"${local()}","cookies":{"theme":"dark"}}`)
+  hide('#65 local_<uuid> under api_key is still hidden', `"api_key": "${asKey}"`, asKey.slice(6))
+  for (const name of ['password_session_id', 'auth-session-id', 'secretSessionId', 'auth:sessionId', 'password/session_id', 'password sessionId']) {
+    const value = 'local_7Ab3c9d1-4e5F-4a6b-8c7D-' + createHash('sha256').update(name).digest('hex').slice(0, 12)
+    hide(`#65 local_<uuid> under ${name} is still hidden`, `{"${name}":"${value}"}`, value.slice(6))
+  }
+}
+
+// #66. A bare upper-case `PASS:` before a sentence is a test verdict only when
+// the sentence says a result AND another line is a FAIL/SKIP/XFAIL verdict.
+// Anything less is hidden. Each case has its own value: a value hidden once is
+// hidden wherever it turns up again.
+{
+  keep('#66 PASS verdict in a checklist', `- PASS: 'all 12 checks are green'\n- FAIL: 'one check is red'`)
+  keep('#66 PASS verdict, double quotes and a full stop', `PASS: "the build finished cleanly."\nSKIP: "no network here"`)
+  keep('#66 PASS verdict as a json key', `{"PASS": "every test passed today"}\nFAIL: "none"`)
+  keep('#66 PASS verdict before a FAIL further down', `[x] PASS: 'login page renders fine'\n\nsome output\n[ ] FAIL: 'logout button'`)
+  const FAIL_LINE = `\nFAIL: 'one check is red'`
+  const hidden: [string, string, string, string][] = [
+    ['a passphrase beside a FAIL line', 'PASS: ', 'correct horse battery staple', FAIL_LINE],
+    ['a passphrase in a checklist', '- PASS: ', 'velvet anchor plum cricket', `\n- FAIL: 'one check is red'`],
+    ['a verdict sentence with no other verdict', 'PASS: ', 'all nine gates are open', ''],
+    ['a verdict sentence in config text', 'user: admin\nPASS: ', 'seven rivers are frozen', '\nport: 5432\n'],
+    ['a second PASS line is not evidence', `PASS: 'parser is quick'\nPASS: `, 'lexer is quick too', ''],
+    ['a FAIL on the same line', 'PASS: ', 'four tides are low', ' FAIL: x'],
+    ['a FAIL in the middle of a line', 'PASS: ', 'five moons are bright', '\nnote FAIL: later'],
+    ['lower-case pass:', 'pass: ', 'six plain words are a phrase', FAIL_LINE],
+    ['the = form', 'PASS=', 'the orange lamp is lit', FAIL_LINE],
+    ['DB_PASS:', 'DB_PASS: ', 'the quiet harbor is dark', FAIL_LINE],
+    ['two words', 'PASS: ', 'copper works', FAIL_LINE],
+    ['symbols', 'PASS: ', `Autumn${'2031'}!`, FAIL_LINE],
+    ['symbols in a sentence', 'PASS: ', 'the k3y is #blue$', FAIL_LINE],
+  ]
+  for (const [label, head, value, tail] of hidden) hide(`#66 ${label}`, `${head}'${value}'${tail}`, value)
+}
+
 // --------------------------------------------------------------- the checks
 
 let bad = 0
@@ -1023,6 +1075,136 @@ for (const text of ROUND_TRIP) {
     if (err) fail(`THROW  ${label}: ${err}`)
     if (ms > LIMIT_MS) fail(`SLOW  ${label}: ${ms} ms`)
   }
+}
+
+// #69 follow-up. Only an odd run of backslashes starts an escape: `\\n` in JSON
+// is an escaped backslash and a plain `n`, so the whole token is hidden, first
+// letter included. After a real escape, a token that only just reaches the
+// length limit with the escape's letter is still hidden. Each token is new: a
+// token hidden once is found again by its value, which would prove nothing.
+{
+  const cases: [string, string, string, string][] = [
+    ['two backslashes, 24 characters', String.raw`\\`, 'nQ7Wd2Xe8Yf3Zg9Ah4Bj0Ck5', ''],
+    ['two backslashes, 32 characters', String.raw`\\`, 'tK2Sl8Tm3Un9Vo4Wp0Xq5Yr1Zs6At7Bu', ''],
+    ['four backslashes', String.raw`\\\\`, 'rC5Hd1Je6Kf2Lg7Mh3Ni8Pj4Qk9Rl0Sm', ''],
+    ['two backslashes, u and hex', String.raw`\\`, 'u00e9Tn3Up8Vq2Wr7Xs1Yt6Zu0Av5Bw9', ''],
+    ['two backslashes, slashed', String.raw`\\`, 'nw5Kx0Jy4/Hz9Ga3Fb8Ec2Dd7Ce1Bf6Ag5Zh0Yi4Xj9Wk3Vl8Um', ''],
+    ['three backslashes and n', String.raw`\\\n`, 'Ez6Fa1Gb7Hc2Jd8Ke3Lf9Mg4Nh0Pi5Qj', String.raw`\\\n`],
+    ['one backslash and n, 23 after it', String.raw`\n`, 'Hb4Nc9Pd2Rf7Tg1Vh6Xj3Zk', String.raw`\n`],
+  ]
+  for (const [label, before, token, kept] of cases) {
+    const text = `{"path":"C:${before}${token}","ok":true}`
+    const out = scrub(text)
+    let parses = true
+    try {
+      JSON.parse(out)
+    } catch {
+      parses = false
+    }
+    if (leaks(out, token)) fail(`MISS  escape: ${label}`)
+    else if (!out.includes(`C:${kept || before}[REDACTED-`)) fail(`PARTIAL  escape: ${label}: ${out}`)
+    else if (!parses) fail(`BROKEN JSON  escape: ${label}: ${out}`)
+    else if (restore(out) !== text) fail(`LOSS  escape: ${label}`)
+  }
+}
+
+// Found by the seeded random test (24 Dec 2026), cut down to the smallest
+// input. `shown` is what must stay readable around the placeholders.
+{
+  const T = (n: number, seed: string): string => {
+    let out = ''
+    for (let i = 0; out.length < n; i++) out += createHash('sha256').update(seed + i).digest('base64').replace(/[+/=]/g, '')
+    return `${out.slice(0, n - 3)}aB7`
+  }
+  const slashed = (seed: string): string => `${T(9, seed + 'a')}/${T(18, seed + 'b')}/${T(16, seed + 'c')}`
+  const dot = slashed('dot')
+  const php = slashed('php').replaceAll('/', '\\/')
+  const long = T(205, 'long')
+  const cut = T(230, 'cut')
+  const dull = 'aG2bD1cAeBCdE'.repeat(15).slice(0, 185) + 'a'.repeat(26)
+  const media = T(300, 'media')
+  const tail = T(24, 'tail')
+  const folder = `${T(14, 'f1')}/Lr/g/${T(18, 'f2')}/+${T(24, 'f3')}`
+  const lead = slashed('lead').replaceAll('/', '\\/')
+  const cases: [string, string, string[], string][] = [
+    ['a slashed key before a full stop', `the key is ${dot}. Done`, [dot], 'the key is @. Done'],
+    ['a slashed key written with \\/', `{"key_text":"${php}"}`, [php], '{"key_text":"@"}'],
+    ['205 characters leave no tail', `see ${long} end`, [long], 'see @ end'],
+    ['a dull tail past 200 characters', `see ${dull} end`, [dull], 'see @ end'],
+    ['230 characters leave no tail', `see ${cut} end`, [cut], 'see @@ end'],
+    ['a 300-character password repeated bare', `password: ${media}\nsee ${media} end`, [media], ''],
+    ['spaces after an unquoted password', `password: ${tail}  \nnext`, [tail], 'password: @  \nnext'],
+    ['a slashed key that starts with \\/', `{"p":"\\\\srv\\\\\\/${lead}"}`, [lead], ''],
+    ['a slashed key after a folder and \\/', `the module index\\/${folder} end`, [folder], 'the module index\\/@ end'],
+  ]
+  for (const [label, text, secrets, shown] of cases) {
+    const out = scrub(text)
+    for (const x of secrets) if (leaks(out, x) || out.includes(x.slice(-5))) fail(`MISS  random: ${label}: ${out}`)
+    if (shown && out.replace(/\[REDACTED-SECRET-[0-9a-f]{8}\]/g, '@') !== shown) fail(`SHAPE  random: ${label}: ${out}`)
+    if (restore(out) !== text) fail(`LOSS  random: ${label}`)
+    if (scrub(out) !== out) fail(`TWICE  random: ${label}: ${scrub(out)}`)
+  }
+  // A known value that starts or ends on a backslash's letter, met again where
+  // that backslash belongs to a JSON escape.
+  const word = T(31, 'echo')
+  const end = T(24, 'end')
+  for (const [first, json] of [
+    [`{"k":"x\\\\n${word}"}`, JSON.stringify({ k: `x\n${word}` })],
+    [`api_key=${end}\\\nnext`, JSON.stringify({ k: `Bearer "${end}"` })],
+  ] as const) {
+    scrub(first)
+    const out = scrub(json)
+    let parses = true
+    try {
+      JSON.parse(out)
+    } catch {
+      parses = false
+    }
+    if (!parses || leaks(out, word) || leaks(out, end) || restore(out) !== json) fail(`BROKEN  random: echo beside an escape: ${out}`)
+  }
+  // A typed placeholder this session never handed out is just text.
+  const typed = '[REDACTED-SECRET-deadbeef],'
+  if (scrub(`password: "${typed}"`).includes(typed)) fail('MISS  random: a password shaped like a placeholder')
+  const inner = T(24, 'inner')
+  keepSecret(inner)
+  if (scrub(`password: "${inner},,;]])"`).includes(',,;]')) fail('MISS  random: punctuation at the end of a password')
+  const beforeSymbols = scrub(`{"content":"${mint('SECRET', T(32, 'symbols'))}!@#"}`)
+  if (beforeSymbols.includes('!@#')) fail(`MISS  random: symbols beside a placeholder: ${beforeSymbols}`)
+  // A known value whose start reads as a JSON escape is hidden whole.
+  const known = `u1234${T(24, 'known')}`
+  keepSecret(known)
+  const escaped = `{"x":"\\${known}"}`
+  const whole = scrub(escaped)
+  if (whole.includes('1234') || restore(whole) !== escaped || !/^\{"x":"\[REDACTED-SECRET-[0-9a-f]{8}\]"\}$/.test(whole)) fail(`MISS  random: a known value that starts like an escape: ${whole}`)
+  // An allowed URL stays as written, even with a long password in it.
+  const inUrl = T(228, 'url')
+  const url = `https://example.org/${inUrl}`
+  const allowed = scrubSecrets(`password: ${inUrl}\nsee ${url}`, makeConfig({ allowUrlHosts: 'example.org' }))
+  if (!allowed.endsWith(url)) fail(`LOSS  random: an allowed URL was changed: ${allowed}`)
+  // Text beside a placeholder in quotes is still judged.
+  const beside = T(16, 'beside')
+  const tagged = scrub(`{"content":"${mint('SECRET', T(32, 'tagged'))}${beside}"}`)
+  if (leaks(tagged, beside)) fail(`MISS  random: a value right after a placeholder: ${tagged}`)
+  for (let i = 0; i < 40; i++) {
+    const rest = `aB1!cD2@eF3#g${i}hI4$Jk5`
+    const o = scrub(`{"content":"${mint('SECRET', T(32, `id${i}`))}${rest}"}`)
+    if (o.includes(rest)) fail(`MISS  random: a password right after a placeholder: ${o}`)
+  }
+  const besides = ['vRjQpZtLwKaYhNcDgFsB=', 'VQKJRTMXPNBHKEYWZGDLSCFAUVQKJRTMXPNBHZGDLSCF=', 'a\u0301C\u0301e\u0301N\u0301o\u0301S\u0301u\u0301Y\u0301'.repeat(2)]
+  for (const [i, x] of besides.entries()) {
+    const o = scrub(`{"content":"${x}${mint('SECRET', T(32, `before${i}`))}"}`)
+    if (o.includes(x)) fail(`MISS  random: a password right before a placeholder: ${o}`)
+  }
+  const named = scrub(`{"content":"api_key=${T(32, 'named')}"}`)
+  if (scrub(named) !== named) fail(`TWICE  random: a named placeholder in quotes: ${scrub(named)}`)
+  keepSecret('\\'.repeat(8))
+  const at = performance.now()
+  scrub(`${'\\'.repeat(400_000)} end`)
+  if (performance.now() - at > 3000) fail(`SLOW  random: 400,000 known backslashes: ${Math.round(performance.now() - at)} ms`)
+  // Long runs of backslashes took quadratic time in an earlier draft.
+  const from = performance.now()
+  scrub('\\'.repeat(400_000))
+  if (performance.now() - from > 3000) fail(`SLOW  random: 400,000 backslashes: ${Math.round(performance.now() - from)} ms`)
 }
 
 console.log(bad === 0 ? `ok  ${HIDE.length} hidden, ${KEEP.length} kept, round trip clean` : `${bad} failure(s)`)
