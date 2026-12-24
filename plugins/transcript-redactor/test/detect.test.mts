@@ -748,6 +748,43 @@ for (const [label, text] of KEEP) {
   const out = scrub(text)
   if (out !== text) fail(`FALSE POSITIVE  ${label}: ${tagCount(out)} placeholder(s)`)
 }
+// A token right after a JSON/JS escape is hidden without taking the escape
+// letter with it, so the scrubbed JSON still parses.
+{
+  for (const [escape, rawPrefix, decodedPrefix] of [
+    ['\\n', 'first\\n', 'first\n'],
+    ['\\t', 'first\\t', 'first\t'],
+    ['\\u00e9', 'first\\u00e9', 'firsté'],
+  ] as const) {
+    const token = mixed(40)
+    const json = `{"content":"${rawPrefix}${token}"}`
+    const out = scrub(json)
+    let parsed: { content?: string }
+    try {
+      parsed = JSON.parse(out)
+    } catch (error) {
+      fail(`JSON  token after ${escape} broke JSON parsing: ${(error as Error).message}`)
+      continue
+    }
+    if (leaks(out, token) || !parsed.content?.startsWith(`${decodedPrefix}[REDACTED-SECRET-`)) {
+      fail(`JSON  token after ${escape} was not hidden with the escape intact`)
+    }
+    if (restore(out) !== json) fail(`JSON  token after ${escape} did not restore to the original JSON`)
+  }
+  const slashed = slashKey()
+  const json = JSON.stringify({ content: `first\n${slashed}` })
+  const out = scrub(json)
+  let parsed: { content?: string } | undefined
+  try {
+    parsed = JSON.parse(out)
+  } catch (error) {
+    fail(`JSON  slash-bearing token after \\n broke JSON parsing: ${(error as Error).message}`)
+  }
+  if (leaks(out, slashed) || !parsed?.content?.startsWith('first\n[REDACTED-SECRET-')) {
+    fail('JSON  slash-bearing token after \\n was not hidden with the escape intact')
+  }
+  if (restore(out) !== json) fail('JSON  slash-bearing token did not restore to the original JSON')
+}
 {
   // 20b: only the key goes, the names printed around it stay readable.
   const out = scrub(cutExportText)
