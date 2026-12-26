@@ -214,8 +214,50 @@ function rehideKnown(text: string): string {
 function rehideLocal(text: string, values: Set<string>): string {
   if (values.size > 64) return rehideWith(text, buildEchoIndex(values))
   let out = text
-  for (const v of [...values].sort((a, b) => b.length - a.length)) if (out.includes(v)) out = out.split(v).join(mint('SECRET', v))
+  for (const v of [...values].sort((a, b) => b.length - a.length)) {
+    if (!out.includes(v)) continue
+    if (!ESCAPE_START.test(v) && !v.endsWith('\\')) {
+      out = out.split(v).join(mint('SECRET', v))
+      continue
+    }
+    const parts: string[] = []
+    let last = 0
+    for (let i = out.indexOf(v); i >= 0; i = out.indexOf(v, last)) {
+      const [done, to] = hideEcho(out, last, i, v)
+      parts.push(done)
+      last = to
+    }
+    out = parts.join('') + out.slice(last)
+  }
   return out
+}
+
+// A known value found right after a lone backslash shares its first letter
+// with a JSON escape: `nRk2S…` hidden once, then `\nRk2S…`. Taking only the
+// value would leave the backslash alone and the JSON invalid, so the backslash
+// is hidden with it. At the other end, a value that ends in a backslash must
+// not take the one that starts `\"`.
+const ESCAPE_START = /^(?:[nrtfbv"\\/]|u[0-9A-Fa-f]{4})/
+// How many backslashes end at `at`. The last answer is kept, so many matches
+// inside one long run count each backslash once.
+let slashRun = { text: '', at: 0, count: 0 }
+function slashesBefore(text: string, at: number): number {
+  const known = slashRun.text === text ? slashRun.at : -1
+  let i = at
+  while (i > 0 && i !== known && text[i - 1] === '\\') i--
+  const count = at - i + (i === known ? slashRun.count : 0)
+  slashRun = { text, at, count }
+  return count
+}
+// Hides the known value `v` at `at`. `last` is the end of what is already
+// written; the answer is the new text and the new end.
+function hideEcho(text: string, last: number, at: number, v: string): [string, number] {
+  const from = at > last && ESCAPE_START.test(v) && slashesBefore(text, at) % 2 === 1 ? at - 1 : at
+  let trail = 0
+  while (v[v.length - 1 - trail] === '\\') trail++
+  let to = at + v.length
+  if (trail % 2 === 1 && ESCAPE_START.test(text.slice(to, to + 5))) to--
+  return [text.slice(last, from) + mint('SECRET', text.slice(from, to)), to]
 }
 
 function rehideWith(text: string, ix: EchoIndex): string {
@@ -237,9 +279,9 @@ function rehideWith(text: string, ix: EchoIndex): string {
         }
       }
       if (found) {
-        parts.push(text.slice(last, i), mint('SECRET', found))
-        i += found.length
-        last = i
+        const [done, to] = hideEcho(text, last, i, found)
+        parts.push(done)
+        last = i = to
         if (i + PREFIX <= text.length) h = prefixHash(text, i)
         continue
       }
@@ -543,26 +585,60 @@ const SHORT_PW = String.raw`(?:pass(?:[_-]?code)?|pwd?)`
 const SHORT_KEY = new RegExp(String.raw`(?:^|[_.-])${SHORT_PW}$`, 'i')
 // A short key (`pass:`) with a number or a short word after it is a count
 // or a status, not a password.
-const shortKeyStatus = (key: string, v: string): boolean => SHORT_KEY.test(key) && (/^[0-9]+$/.test(v) || /^[a-z]{1,8}$/.test(v))
+//
+// A test log's verdict (`- PASS: 'all 12 checks are green'`) is one too: the
+// key is exactly `PASS`, upper case, with no prefix, written with a colon, and
+// the quoted value is three or more plain words (letters and digits, one space
+// apart, an optional closing `.` or `!`). `head` is the text matched before
+// the value, so the colon has to sit right after `PASS` itself; a name in a
+// sibling field (`"name": "PASS"`) does not count. Left hidden on purpose:
+// `pass:` (lower case), `DB_PASS`, a value with symbols (`'Summer2024!'`), and
+// the `=` form. `PASS='all 12 checks are green'` is a shell or .env assignment,
+// and an assignment sets a password; a verdict is written with a colon.
+//
+// Plain words alone are not enough: `PASS: 'correct horse battery staple'` is
+// a passphrase. When unsure, it is hidden. The sentence is a verdict only if
+// BOTH hold:
+//   - it says a result: it has a word like `are`, `is`, `passed` or `works`
+//     (VERDICT_WORD), which a passphrase of random words does not;
+//   - the text is a test log: another line starts (after spaces and a `-`,
+//     `*`, `[x]` or `[ ]` list marker) with `FAIL:`, `SKIP:`, `SKIPPED:` or
+//     `XFAIL:`. A second `PASS:` does not count: two of them can be two
+//     passwords.
+// The gap: a passphrase that is itself such a sentence (`'my dog is very
+// old'`), right in a log with a `FAIL:` line, is shown. The scan for verdict
+// lines runs once per text, and only when a `PASS:` sentence turns up.
+const VERDICT_HEAD = /PASS\\?["']?[ \t]*:[ \t]*(?:\\?["'])?$/
+const VERDICT_TEXT = /^[A-Za-z0-9]+(?: [A-Za-z0-9]+){2,}[.!]?$/
+const VERDICT_WORD = /(?:^| )(?:is|are|was|were|passed|passes|works|worked|succeeded|succeeds|completed|finished|renders|rendered|loads|loaded|returns|returned)(?=[ .!]|$)/i
+const OTHER_VERDICT = /^[ \t]*(?:[-*][ \t]+)?(?:\[[ xX]\][ \t]+)?(?:FAIL|SKIP(?:PED)?|XFAIL)[ \t]*:/m
+function verdictLog(text: string): () => boolean {
+  let log: boolean | undefined
+  return () => (log ??= OTHER_VERDICT.test(text))
+}
+const isVerdict = (key: string, v: string, head: string, inLog: () => boolean): boolean =>
+  key === 'PASS' && VERDICT_HEAD.test(head) && VERDICT_TEXT.test(v) && VERDICT_WORD.test(v) && inLog()
+const shortKeyStatus = (key: string, v: string, head = '', inLog: () => boolean = () => false): boolean =>
+  SHORT_KEY.test(key) && (/^[0-9]+$/.test(v) || /^[a-z]{1,8}$/.test(v) || isVerdict(key, v, head, inLog))
 const STRONG_QUOTED = new RegExp(
   String.raw`((?:^|[\s{,;(\[])(\\?["']?)((?:[A-Za-z0-9._-]*[_.-]|pg)?${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})\2[ \t]*[:=][ \t]*)(\\?["'])([^\n]{3,200}?)\4`,
   'gim',
 )
 // A YAML list item (`- password: x`, compose `- DB_PASS=x`) counts too.
 const STRONG_LINE = new RegExp(
-  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$`,
+  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})(?=[ \t]*$)`,
   'gim',
 )
 // `DB_PASS=`: upper case with a separator only, so prose `Pass:` is left.
-const ENV_PASS = /^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?()[A-Z0-9_]*_PASS[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$/gm
+const ENV_PASS = /^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?()[A-Z0-9_]*_PASS[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})(?=[ \t]*$)/gm
 // A Gmail app password written unquoted: four groups of four letters.
 const APP_PASSWORD = new RegExp(
-  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[A-Za-z0-9._-]*${PW_WORD}[ \t]*[:=][ \t]*)([a-z]{4}(?: [a-z]{4}){3})[ \t]*$`,
+  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[A-Za-z0-9._-]*${PW_WORD}[ \t]*[:=][ \t]*)([a-z]{4}(?: [a-z]{4}){3})(?=[ \t]*$)`,
   'gim',
 )
 // The line after a YAML block indicator: `password: |` then the value.
 const BLOCK_PASSWORD = new RegExp(
-  String.raw`^([ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9._-]*${PW_WORD}["']?[ \t]*:[ \t]*[|>][-+]?[0-9]?[ \t]*\r?\n[ \t]+)(\S[^\n]{2,199}?)[ \t]*(?=\r?$)`,
+  String.raw`^([ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9._-]*${PW_WORD}["']?[ \t]*:[ \t]*[|>][-+]?[0-9]?[ \t]*\r?\n[ \t]+)(\S[^\n]{2,199}?)(?=[ \t]*\r?$)`,
   'gim',
 )
 // SQL: `CREATE USER x WITH PASSWORD '...'`, MySQL `IDENTIFIED BY '...'`.
@@ -780,10 +856,26 @@ const BOUNDARY = /Content-Type:[ \t]*multipart\/[^\n]*?(?:\r?\n[ \t][^\n]*?)?\bb
 // tokens. `/` and `.` are left out of a candidate on purpose: with them in,
 // every long file path becomes one. A token never starts inside a `%XX` or
 // JSON/JS escape, and `=` only counts as padding when nothing follows it.
-const NOT_IN_ESCAPE = String.raw`(?<!\\(?=[nrtfbv])|\\(?=u[0-9A-Fa-f]{4})|\\u[0-9A-Fa-f]{0,3})`
-const CAND_BODY = String.raw`[A-Za-z0-9+_-]{12,200}(?:={1,2}(?![A-Za-z0-9=]))?`
+//
+// A backslash starts an escape only at the end of an odd run: `\\n` in JSON
+// is an escaped backslash and a plain `n`, so a token may start at that `n`.
+const ODD_BACKSLASH = String.raw`(?<!\\)(?:\\\\)*\\`
+const NOT_IN_ESCAPE = String.raw`(?<!${ODD_BACKSLASH}(?=[nrtfbv])|${ODD_BACKSLASH}(?=u[0-9A-Fa-f]{4})|${ODD_BACKSLASH}u[0-9A-Fa-f]{0,3})`
+const AFTER_ESCAPE = String.raw`(?<=[%=]3D|${ODD_BACKSLASH}[nrtfbv]|${ODD_BACKSLASH}u[0-9A-Fa-f]{4})`
+// The letters of the escape right before a token.
+const ESCAPE_TAIL = new RegExp(String.raw`${ODD_BACKSLASH}([nrtfbv]|u[0-9A-Fa-f]{4})$`)
+const escapeTail = (text: string, at: number): string => text.slice(Math.max(0, at - 64), at).match(ESCAPE_TAIL)?.[1] ?? ''
+// A run longer than 200 is cut into pieces, never leaving a tail under 12
+// characters that no candidate would cover; `cutEnd` in scrubTokens hides
+// every later piece of a run whose earlier piece was hidden.
+const CAND_BODY = String.raw`(?:[A-Za-z0-9+_-]{200}(?=[A-Za-z0-9+_-]{12})|[A-Za-z0-9+_-]{12,211})(?:={1,2}(?![A-Za-z0-9=]))?`
 const CANDIDATE_SRC = String.raw`${NOT_IN_ESCAPE}(?<=%[0-9A-Fa-f]{2})(?<!%25)${CAND_BODY}|${NOT_IN_ESCAPE}(?<=%25[0-9A-Fa-f]{2})${CAND_BODY}|${NOT_IN_ESCAPE}(?<!%[0-9A-Fa-f]?|%25[0-9A-Fa-f]?)${CAND_BODY}`
-const SLASHED_SRC = String.raw`${NOT_IN_ESCAPE}(?:(?<=${ESC})|(?<![A-Za-z0-9+/_.%~-]))[A-Za-z0-9+/]{20,300}={0,2}(?![A-Za-z0-9+/=_.%~-])`
+// A slash may be written `\/` (PHP and others write JSON that way); the run
+// is then judged with plain slashes. It never starts between the two; a key
+// that itself starts with a slash is taken from the character after.
+// The slash is checked before the backslashes behind it: the other way round, a
+// long run of backslashes takes quadratic time.
+const SLASHED_SRC = String.raw`${NOT_IN_ESCAPE}(?!/(?<=${ODD_BACKSLASH}/))(?:${AFTER_ESCAPE}|(?<=(?<![A-Za-z0-9+/_.%~-])\\/)|(?<![A-Za-z0-9+/_.%~-]))(?:[A-Za-z0-9+/]|(?<!\\)\\/){20,300}={0,2}(?![A-Za-z0-9+/=_%~-]|\\/|\.[A-Za-z0-9+/_%~-])`
 const CANDIDATE = new RegExp(CANDIDATE_SRC, 'g')
 const SCAN = new RegExp(`(${SLASHED_SRC})|${CANDIDATE_SRC}`, 'g')
 
@@ -954,8 +1046,21 @@ function lettersLookRandom(token: string, named: boolean, h: number): boolean {
 // (`Cookie: sid=<uuid>`, `Set-Cookie:`, `curl -b`) a `sid` is the session
 // credential, so the `sid` exemption stops there.
 const SESSION_UUID = new RegExp(`^${UUID}$`, 'i')
+// The Claude Code desktop app's local session ids are `local_<uuid>`. They
+// are kept only beside a name that is exactly a session id (`sessionId`,
+// `session_id`), never a longer one such as `password_session_id`; the cookie
+// rule below still uses the bare SESSION_UUID.
+const LOCAL_SESSION_UUID = new RegExp(`^local_${UUID}$`, 'i')
 const SEP_SRC = String.raw`(?:${Q}|\s){0,6}[:=]{1,2}(?:${Q}|\s){0,4}`
 const SESSION_ID_NAME = new RegExp(String.raw`sess(?:ion)?[_-]?id${SEP_SRC}$`, 'i')
+// Something named a cookie with a value: a `Cookie:` header, `"cookies": {`,
+// `cookieJar = [`. Where it ends is not tracked: every local session id after
+// it in the text stays hidden.
+const COOKIE_START = /cookie[\w.-]{0,200}\\{0,3}["']?\s*[:=]/i
+// Written with a colon, as the desktop app does; `sessionId=` is a cookie's or
+// a URL's form.
+const COLON_SRC = SEP_SRC.replace('[:=]{1,2}', ':')
+const PLAIN_SESSION_ID_NAME = new RegExp(String.raw`(?:^|[\n"'{,(\[])[ \t]*(?:-[ \t]+)?sess(?:ion)?[_-]?id${COLON_SRC}$`, 'i')
 const SID_NAME_SRC = String.raw`(?<![A-Za-z])sid${SEP_SRC}`
 const SID_NAME = new RegExp(`${SID_NAME_SRC}$`, 'i')
 const COOKIE_CONTEXT = /(?:(?:set-)?cookie["']?[ \t]*:|(?:^|\s)(?:-b|--cookie)[ \t]+)[^\n]*$/i
@@ -966,7 +1071,9 @@ function sessionIdName(before: string): boolean {
 // generated-password rule would otherwise take whole.
 const QUOTED_SESSION_ID = new RegExp(String.raw`^[\w-]*?(?:sess(?:ion)?[_-]?id${SEP_SRC}|${SID_NAME_SRC})${UUID}$`, 'i')
 
-function looksSecret(token: string, before: string, cfg: Config): boolean {
+// `inCookies`: the token sits after something named a cookie, where a session id is the
+// credential.
+function looksSecret(token: string, before: string, cfg: Config, inCookies = false): boolean {
   if (token.startsWith('REDACTED-')) return false
   if (cfg.allow.has(token) || DIGITS_ONLY.test(token)) return false
   const named = NAMED.test(before)
@@ -975,6 +1082,7 @@ function looksSecret(token: string, before: string, cfg: Config): boolean {
   // a public id. Each `+` part has to be one, so base64 is still judged.
   if (token.includes('+') && token.split('+').every((p) => p === '' || WORD_PART.test(p) || isPublicId(p, named, cfg))) return false
   if (named && SESSION_UUID.test(token) && sessionIdName(before)) return false
+  if (named && !inCookies && LOCAL_SESSION_UUID.test(token) && PLAIN_SESSION_ID_NAME.test(before)) return false
   // An MCP tool name (`mcp__<server>__<tool>`) joins two names, and the
   // server's can hold a UUID. Judged whole it reads as a mixed-case key, and
   // a hidden tool name can't be loaded or called. Each part is judged alone.
@@ -1005,7 +1113,8 @@ function looksSecret(token: string, before: string, cfg: Config): boolean {
 
 // A slash-bearing base64 run, judged on the parts that are not words, so a
 // path like `uploads/2026/10/12/Report2Final` stays a path.
-function slashedSecret(run: string, named: boolean, cfg: Config): boolean {
+function slashedSecret(run: string, esc: string, named: boolean, cfg: Config): boolean {
+  if (esc && slashedSecret(esc + run, '', named, cfg)) return true
   if (cfg.allow.has(run)) return false
   const body = run.replace(/=+$/, '').replace(/^\/+/, '')
   if (!body.includes('/') || !isMixed(body) || countsUp(body)) return false
@@ -1021,6 +1130,9 @@ function slashedSecret(run: string, named: boolean, cfg: Config): boolean {
 // -------------------------------------------------------------- the passes
 
 // Mints `value` unless it is already a placeholder, allowed, or a stand-in.
+// Only placeholders this session handed out count: anyone can type one that
+// looks the same, and then it is just text.
+const withoutLiveTags = (v: string): string => v.replace(TAG, (t) => (byTag.has(t) ? '' : t))
 function pairOut(cfg: Config, head: string, value: string, tail = ''): string {
   if (WHOLE_TAG.test(value) || cfg.allow.has(value) || isStandIn(value)) return head + value + tail
   return head + mint('SECRET', value) + tail
@@ -1157,10 +1269,11 @@ function scrubCommandLines(text: string, cfg: Config): string {
 function scrubAssignments(text: string, cfg: Config): string {
   let out = text
   // A value under a key that says it is public is left: a publishable key.
+  const inLog = verdictLog(text)
   const value = (head: string, key: string, v: string, tail = ''): string => {
     if (/public|publishable/i.test(key)) return head + v + tail
     if (PUBLIC_PREFIX.test(v) && !/secret|private/i.test(key) && isPublicId(v, false, cfg)) return head + v + tail
-    if (shortKeyStatus(key, v)) return head + v + tail
+    if (shortKeyStatus(key, v, head, inLog)) return head + v + tail
     return pairOut(cfg, head, v, tail)
   }
   // A value whose name sits in a sibling field.
@@ -1179,7 +1292,15 @@ function scrubAssignments(text: string, cfg: Config): string {
   }
   if (PW_SYMBOL.test(out)) {
     out = out.replace(QUOTED_VALUE, (m, q: string, v: string, offset: number, whole: string) => {
-      if (!looksGenerated(v) || isStandIn(v) || cfg.allow.has(v)) return m
+      // Nothing but placeholders and a plain name (`api_key=`): done. Any other
+      // text beside one, even a symbol, is judged with it, and the random
+      // digits of the placeholder's id don't count.
+      const tagged = v.includes('[REDACTED-')
+      if (tagged) {
+        const rest = withoutLiveTags(v).replace(/^(?:(?:api|access|auth|client|secret)[_-]?)?(?:key|token|secret|password)[=:]+/i, '')
+        if (rest === '') return m
+      }
+      if (!looksGenerated(tagged ? v.replace(TAG, '[REDACTED-SECRET-1a2b3c4d]') : v) || isStandIn(v) || cfg.allow.has(v)) return m
       if (QUOTED_SESSION_ID.test(v) && !COOKIE_CONTEXT.test(whole.slice(Math.max(0, offset - 64), offset))) return m
       // A MIME boundary is random by design and public.
       if (/boundary=$/i.test(whole.slice(Math.max(0, offset - 9), offset))) return m
@@ -1355,8 +1476,11 @@ function decodedHoldsSecret(d: string): boolean {
     if (firstHit(re, d)) return true
   }
   if (/pass|secret|key|token/i.test(d)) {
-    for (const m of d.matchAll(STRONG_LINE)) if (!isStandIn(m[3]!) && !WHOLE_TAG.test(m[3]!) && !shortKeyStatus(m[2]!, m[3]!)) return true
-    for (const m of d.matchAll(STRONG_QUOTED)) if (!isStandIn(m[5]!) && !WHOLE_TAG.test(m[5]!) && !shortKeyStatus(m[3]!, m[5]!)) return true
+    // Judged like scrubAssignments judges them, so a test log's `PASS:`
+    // verdict in decoded text is not a secret either.
+    const inLog = verdictLog(d)
+    for (const m of d.matchAll(STRONG_LINE)) if (!isStandIn(m[3]!) && !WHOLE_TAG.test(m[3]!) && !shortKeyStatus(m[2]!, m[3]!, m[1]!, inLog)) return true
+    for (const m of d.matchAll(STRONG_QUOTED)) if (!isStandIn(m[5]!) && !WHOLE_TAG.test(m[5]!) && !shortKeyStatus(m[3]!, m[5]!, m[1]! + m[4]!, inLog)) return true
   }
   if (d.includes('://')) for (const m of d.matchAll(URL_PASSWORD)) if (!URL_PASSWORD_WORD.test(m[2]!)) return true
   return false
@@ -1546,7 +1670,20 @@ function scrubTokens(text: string, cfg: Config): string {
     for (const b of boundaries) if (core.length >= 8 && b.includes(core)) return true
     return false
   }
+  let cutEnd = -1
+  let cookieStart: number | undefined
+  const cookieStartAt = (): number => {
+    if (cookieStart === undefined) {
+      const at = text.search(COOKIE_START)
+      cookieStart = at < 0 ? Infinity : at
+    }
+    return cookieStart
+  }
   const judge = (token: string, offset: number, whole: string): string => {
+    const hide = (): string => {
+      cutEnd = offset + token.length
+      return mint('SECRET', token)
+    }
     const span = spans.at(offset)
     if (span === 'hard') return token
     const after = whole.slice(offset + token.length, offset + token.length + 8)
@@ -1555,16 +1692,40 @@ function scrubTokens(text: string, cfg: Config): string {
     if (span === 'soft' || (boundaries.size > 0 && isBoundary(token))) {
       if (!NAMED.test(beforeAt(whole, offset))) return token
     }
-    return looksSecret(token, beforeAt(whole, offset), cfg) ? mint('SECRET', token) : token
+    const inCookies = LOCAL_SESSION_UUID.test(token) && cookieStartAt() < offset
+    if (offset === cutEnd || looksSecret(token, beforeAt(whole, offset), cfg, inCookies)) return hide()
+    // A dull tail must not lower the score of the first 200 characters.
+    if (token.length > 200 && looksSecret(token.slice(0, 200), beforeAt(whole, offset), cfg)) return hide()
+    // Outside JSON the escape's letters may be the token's own first letters
+    // (`C:\tmp\<token>`), and without them the rest can fall just under a
+    // threshold. Unsure, so it is judged with them too, and hidden if it fails.
+    const esc = escapeTail(whole, offset)
+    if (esc && looksSecret(esc + token, beforeAt(whole, offset - esc.length), cfg)) return hide()
+    return token
   }
   return text.replace(SCAN, (m: string, slashed: string | undefined, offset: number, whole: string) => {
     if (slashed === undefined) return judge(m, offset, whole)
     if (m.includes('/')) {
       const span = spans.at(offset)
       const named = NAMED.test(beforeAt(whole, offset))
-      if (span !== 'hard' && (span !== 'soft' || named) && slashedSecret(m, named, cfg)) return mint('SECRET', m)
+      if (span !== 'hard' && (span !== 'soft' || named) && slashedSecret(m.replaceAll('\\/', '/'), escapeTail(whole, offset), named, cfg)) return mint('SECRET', m)
     }
-    return m.replace(CANDIDATE, (t: string, o: number) => judge(t, offset + o, whole))
+    const cut = (part: string, from: number): string => part.replace(CANDIDATE, (t: string, o: number) => judge(t, from + o, whole))
+    if (!m.includes('\\/')) return cut(m, offset)
+    // Not a key as a whole, but one may start or end at a `\/`
+    // (`folder\/<key>`), so each part is judged alone too.
+    let from = offset
+    return m
+      .split('\\/')
+      .map((part) => {
+        const at = from
+        from += part.length + 2
+        const span = spans.at(at)
+        const named = NAMED.test(beforeAt(whole, at))
+        const key = part.length >= 20 && span !== 'hard' && (span !== 'soft' || named) && slashedSecret(part, '', named, cfg)
+        return key ? mint('SECRET', part) : cut(part, at)
+      })
+      .join('\\/')
   })
 }
 
@@ -1577,7 +1738,8 @@ export function scrubSecrets(text: string, cfg: Config): string {
   parked = startParking(text)
   local = new Set()
   try {
-    let out = rehideKnown(parkAllowedUrls(text, cfg))
+    const kept = parkAllowedUrls(text, cfg)
+    let out = rehideKnown(kept)
     out = parkOpaque(out)
     out = scrubKeyBlocks(out, cfg)
     if (out.includes('eyJ')) out = out.replace(DOTTED, (m) => scrubJwtChain(m, cfg))
@@ -1592,8 +1754,14 @@ export function scrubSecrets(text: string, cfg: Config): string {
     // A value hidden at one spot in this text is hidden at its other spots
     // too: a HAR repeats each query parameter in `url` and `queryString`.
     if (local.size > 0) out = rehideLocal(out, local)
-    return unpark(out)
+    out = unpark(out)
+    // A run long enough to be parked as media is a secret after all when the
+    // same text also holds it as one (`password: <300 characters>`).
+    // Not when it holds an allowed URL, which stays as written.
+    // All of the text's values, since a long one may have been hidden in pieces.
+    return kept === text && [...local].some((v) => v.length >= 200) ? rehideLocal(out, local) : out
   } finally {
+    slashRun = { text: '', at: 0, count: 0 }
     parked = outer
     local = outerLocal
   }
