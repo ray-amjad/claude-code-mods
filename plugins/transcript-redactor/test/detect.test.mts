@@ -1208,7 +1208,8 @@ for (const text of ROUND_TRIP) {
 }
 
 // #70. Power BI resource names and Windows package names are kept; the same
-// shapes beside a key's name, and random keys with a similar ending, are not.
+// shapes beside a key's name, a numbered name with no resource file type after
+// it, and random keys with a similar ending, are not.
 // Each hidden value is new, since a value hidden once stays hidden.
 {
   const names = [
@@ -1217,9 +1218,13 @@ for (const text of ROUND_TRIP) {
     String.raw`Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState`,
     'Microsoft.WindowsCalculator_8wekyb3d8bbwe',
     'corporate_theme4071936258140397.json',
+    'Backgroundimage4071936258140397.png',
+    'Company_logo5182047369251408.JPEG',
   ]
   for (const name of names) {
-    for (const text of [name, JSON.stringify({ path: name })]) {
+    const path = String.raw`C:\reports\${name}`
+    const texts = [name, JSON.stringify({ path: name }), path, JSON.stringify({ path }), JSON.stringify(`list:\n${name}\nend`), `see ${name}, end`]
+    for (const text of texts) {
       const out = scrub(text)
       if (out !== text) fail(`FALSE POSITIVE  #70 ${name}: ${out}`)
     }
@@ -1240,6 +1245,20 @@ for (const text of ROUND_TRIP) {
     const value = numbered(`named${i}`)
     return [`numbered name, ${label}`, wrap(value), value]
   })
+  // A file type after it does not excuse a value beside a key's name.
+  wraps.push(['json, escaped newline', (v) => JSON.stringify(`password:\n  ${v}`)])
+  for (const [i, [label, wrap]] of wraps.entries()) {
+    const value = numbered(`file${i}`)
+    cases.push([`numbered file, ${label}`, wrap(`${value}.json`), value])
+  }
+  // Without a resource file type right after it, it could be a password.
+  const suffixes = ['', '. Done', '.example.org', '.jsonx', '.png_x', '.txt', ' .json', '"', String.raw`\n.json`]
+  for (const word of ['Password', 'Hunter_Winter']) {
+    for (const suffix of suffixes) {
+      const value = `${word}${digits(16, `${word}${suffix}`)}`
+      cases.push([`${word} and 16 digits, then ${JSON.stringify(suffix)}`, `${value}${suffix}`, value])
+    }
+  }
   const packaged = 'HunterWinter_8wekyb3d8bbwe'
   cases.push(['package name, API_KEY=', `API_KEY=${packaged}`, packaged])
   const bare: [string, string][] = [
