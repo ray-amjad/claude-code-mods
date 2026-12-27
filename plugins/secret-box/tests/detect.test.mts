@@ -1223,7 +1223,7 @@ for (const text of ROUND_TRIP) {
   ]
   for (const name of names) {
     const path = String.raw`C:\reports\${name}`
-    const texts = [name, JSON.stringify({ path: name }), path, JSON.stringify({ path }), JSON.stringify(`list:\n${name}\nend`), `see ${name}, end`]
+    const texts = [name, JSON.stringify({ path: name }), path, JSON.stringify({ path }), JSON.stringify(`list:\n${name}\nend`), `see ${name}, end`, `Open ${name}. Then`, `(${name}).`, `a.txt\n${name}\n${name}\nb.txt`, `- name: ${name}\n`]
     for (const text of texts) {
       const out = scrub(text)
       if (out !== text) fail(`FALSE POSITIVE  #70 ${name}: ${out}`)
@@ -1231,6 +1231,8 @@ for (const text of ROUND_TRIP) {
   }
   const digits = (n: number, seed: string): string => BigInt(`0x1${createHash('sha256').update(seed).digest('hex')}`).toString().slice(-n)
   const random = (seed: string): string => `aB7${createHash('sha256').update(seed).digest('base64').replace(/[+/=]/g, '').slice(0, 15)}`
+  // Each digit once or twice: always random enough to be hidden.
+  const mixed = (seed: string): string => [...'0123456789012345'].map((d, i) => createHash('sha256').update(`${seed}${i}`).digest('hex') + d).sort().map((x) => x.at(-1)).join('')
   const numbered = (seed: string): string => `Hunter_Winter${digits(16, seed)}`
   const wraps: [string, (v: string) => string][] = [
     ['API_KEY=', (v) => `API_KEY=${v}`],
@@ -1251,11 +1253,19 @@ for (const text of ROUND_TRIP) {
     const value = numbered(`file${i}`)
     cases.push([`numbered file, ${label}`, wrap(`${value}.json`), value])
   }
+  // Nor does any spacing or marker between the name and the value.
+  const joins = [':\n    ', ' :\n\n\t', ' =\r\n', ':\n  - ', ': |\n    ', ': >-\n      ', ' is ', `:${' '.repeat(100)}`, `:${'\n'.repeat(600)}`, `:${'\n'.repeat(600)}&quot;`, String.raw`\" : \"`, String.raw`:\n\n\t`]
+  for (const word of ['password', 'API_KEY', '--token', 'Passphrase']) {
+    for (const join of joins) {
+      const value = `Password${mixed(`${word}${join}`)}`
+      cases.push([`numbered file after ${JSON.stringify(word + join.slice(0, 20))}`, `${word}${join}${value}.json`, value])
+    }
+  }
   // Without a resource file type right after it, it could be a password.
-  const suffixes = ['', '. Done', '.example.org', '.jsonx', '.png_x', '.txt', ' .json', '"', String.raw`\n.json`]
+  const suffixes = ['', '. Done', '.example.org', '.jsonx', '.png_x', '.json-x', '.json.bak', '.png.example.org', '.json@host', '.json/x', '.json$x', '.json:x', String.raw`.json\u0040host`, '.txt', ' .json', '"', String.raw`\n.json`]
   for (const word of ['Password', 'Hunter_Winter']) {
     for (const suffix of suffixes) {
-      const value = `${word}${digits(16, `${word}${suffix}`)}`
+      const value = `${word}${mixed(`${word}${suffix}`)}`
       cases.push([`${word} and 16 digits, then ${JSON.stringify(suffix)}`, `${value}${suffix}`, value])
     }
   }

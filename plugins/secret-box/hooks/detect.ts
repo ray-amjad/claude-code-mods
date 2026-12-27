@@ -1657,17 +1657,25 @@ const HASHED_ASSET = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_][0-9a-f]{8,64}$/
 
 // Power BI adds a long number to a theme's or image's name
 // (`Corporate_theme4071936258140397.json`): words, then 14 to 17 digits, then a
-// file type. Without the file type, or with an `@` after it (a URL user), it
-// could be a password, so it is judged.
-const RESOURCE_EXT = /^\.(?:json|png|jpe?g|gif|svg|bmp|webp)(?![A-Za-z0-9_@])/i
+// file type that ends the name. Only the endings listed here count: with
+// anything else after it (`.json-x`, `.json@host`) it could be a password.
 const NUMBERED_NAME = /^(?:[A-Za-z][a-z]+_|[A-Z]{2,}_)*[A-Za-z][a-z]+[0-9]{14,17}$/
-// An escape between a key's name and the token (`password:\n<token>` in JSON)
-// counts as the space it stands for.
-const ESCAPED_SPACE = /\\(?:[nrtfbv]|u[0-9A-Fa-f]{4})/g
+const RESOURCE_END =
+  /^\.(?:json|png|jpe?g|gif|svg|bmp|webp)(?:,|[,;:.!?)\]}>|]{0,3}(?:$|[\s"'`<]|\\{1,3}(?:[nrt"'`]|u00(?:0[9ad]|2[027]|3[ce]))))/i
+// Any word for a key in the last 64 characters, however it is joined to the
+// name, and the name is judged. Spaces, symbols and escapes count as one
+// character, so a blank line or an indent does not push the word out of reach.
+const KEY_WORD = new RegExp(`${NAME_WORDS}|pass|pw|cred`, 'i')
+const FILLER = /(?:\\(?:[nrtfbv]|u[0-9A-Fa-f]{4})|[^A-Za-z0-9])+/g
 
-function numberedFile(token: string, before: string, after: string): boolean {
-  if (!RESOURCE_EXT.test(after) || !NUMBERED_NAME.test(token)) return false
-  return !NAMED.test(before) && !NAMED.test(before.replace(ESCAPED_SPACE, ' '))
+function numberedFile(token: string, offset: number, whole: string): boolean {
+  if (!NUMBERED_NAME.test(token)) return false
+  const end = offset + token.length
+  if (!RESOURCE_END.test(whole.slice(end, end + 24))) return false
+  const before = withoutLiveTags(whole.slice(Math.max(0, offset - 512), offset)).replace(FILLER, '_')
+  // Mostly filler that far back: a key's name may stand before it.
+  if (offset > 512 && before.length < 64) return false
+  return !KEY_WORD.test(before.slice(-64))
 }
 
 // A hashed class name in a <style> block: `.rio-card-header-<hash> {`. It
@@ -1709,7 +1717,7 @@ function scrubTokens(text: string, cfg: Config): string {
     const after = whole.slice(offset + token.length, offset + token.length + 8)
     if (ASSET_EXT.test(after) && HASHED_ASSET.test(token) && !NAMED.test(beforeAt(whole, offset))) return token
     if (cssClass(token, offset, whole, after)) return token
-    if (offset !== cutEnd && numberedFile(token, beforeAt(whole, offset), after)) return token
+    if (offset !== cutEnd && numberedFile(token, offset, whole)) return token
     if (span === 'soft' || (boundaries.size > 0 && isBoundary(token))) {
       if (!NAMED.test(beforeAt(whole, offset))) return token
     }
