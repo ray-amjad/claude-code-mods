@@ -1207,5 +1207,56 @@ for (const text of ROUND_TRIP) {
   if (performance.now() - from > 3000) fail(`SLOW  random: 400,000 backslashes: ${Math.round(performance.now() - from)} ms`)
 }
 
+// #70. Power BI resource names and Windows package names are kept; the same
+// shapes beside a key's name, and random keys with a similar ending, are not.
+// Each hidden value is new, since a value hidden once stays hidden.
+{
+  const names = [
+    'Corporate_theme4071936258140397.json',
+    'Company_logo4071936258140397.png',
+    String.raw`Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState`,
+    'Microsoft.WindowsCalculator_8wekyb3d8bbwe',
+    'corporate_theme4071936258140397.json',
+  ]
+  for (const name of names) {
+    for (const text of [name, JSON.stringify({ path: name })]) {
+      const out = scrub(text)
+      if (out !== text) fail(`FALSE POSITIVE  #70 ${name}: ${out}`)
+    }
+  }
+  const digits = (n: number, seed: string): string => BigInt(`0x1${createHash('sha256').update(seed).digest('hex')}`).toString().slice(-n)
+  const random = (seed: string): string => `aB7${createHash('sha256').update(seed).digest('base64').replace(/[+/=]/g, '').slice(0, 15)}`
+  const numbered = (seed: string): string => `Hunter_Winter${digits(16, seed)}`
+  const wraps: [string, (v: string) => string][] = [
+    ['API_KEY=', (v) => `API_KEY=${v}`],
+    ['password:', (v) => `password: ${v}`],
+    ['json token', (v) => `{"token":"${v}"}`],
+    ['url password', (v) => `postgres://app:${v}@db.example.org/app`],
+    ['url user', (v) => `https://${v}@example.org/repo`],
+    ['url parameter', (v) => `https://example.org/x?token=${v}`],
+    ['Bearer', (v) => `Authorization: Bearer ${v}`],
+  ]
+  const cases: [string, string, string][] = wraps.map(([label, wrap], i) => {
+    const value = numbered(`named${i}`)
+    return [`numbered name, ${label}`, wrap(value), value]
+  })
+  const packaged = 'HunterWinter_8wekyb3d8bbwe'
+  cases.push(['package name, API_KEY=', `API_KEY=${packaged}`, packaged])
+  const bare: [string, string][] = [
+    ['random, then 16 digits', `${random('r1')}${digits(16, 'd1')}`],
+    ['a word, random, then 16 digits', `Hunter_${random('r2')}${digits(16, 'd2')}`],
+    ['random, then the publisher id', `${random('r3')}_8wekyb3d8bbwe`],
+    ['13 digits', `Hunter_Winter${digits(13, 'd4')}`],
+    ['18 digits', `Hunter_Winter${digits(18, 'd5')}`],
+    ['letters after the number', `Hunter_Winter${digits(16, 'd6')}xQ`],
+  ]
+  for (const [label, value] of bare) cases.push([label, `see ${value} end`, value])
+  for (const [label, text, value] of cases) {
+    const out = scrub(text)
+    if (leaks(out, value)) fail(`MISS  #70 ${label}: ${out}`)
+    if (restore(out) !== text) fail(`LOSS  #70 ${label}`)
+  }
+}
+
 console.log(bad === 0 ? `ok  ${HIDE.length} hidden, ${KEEP.length} kept, round trip clean` : `${bad} failure(s)`)
 if (bad > 0) process.exitCode = 1

@@ -989,7 +989,15 @@ function isWordish(part: string): boolean {
   return segs.every((seg) => WORDY.test(seg) || /^[A-Z]{2,4}$/.test(seg) || /^[0-9]{1,4}$/.test(seg))
 }
 
+// Power BI adds a long number to a theme's or image's name
+// (`Corporate_theme4071936258140397`): words, then 14 to 17 digits at the end.
+const NUMBERED_NAME = /^(?:[A-Za-z][a-z]+_|[A-Z]{2,}_)*[A-Za-z][a-z]+[0-9]{14,17}$/
+// Microsoft's public publisher id, the same on every Windows machine.
+const MS_PACKAGE = /^[A-Za-z]+_8wekyb3d8bbwe$/
+
 function looksLikeName(token: string, named: boolean): boolean {
+  // Beside a key's name either could be a password, so it is judged as before.
+  if (!named && (NUMBERED_NAME.test(token) || MS_PACKAGE.test(token))) return true
   if (isCamelName(token)) return true
   // A name beside the token outweighs the alphabet rule.
   if (!named && isAlphabet(token)) return true
