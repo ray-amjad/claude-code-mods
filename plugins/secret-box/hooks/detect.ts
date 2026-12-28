@@ -989,7 +989,12 @@ function isWordish(part: string): boolean {
   return segs.every((seg) => WORDY.test(seg) || /^[A-Z]{2,4}$/.test(seg) || /^[0-9]{1,4}$/.test(seg))
 }
 
+// Microsoft's public publisher id, the same on every Windows machine.
+const MS_PACKAGE = /^[A-Za-z]+_8wekyb3d8bbwe$/
+
 function looksLikeName(token: string, named: boolean): boolean {
+  // Beside a key's name it could be a password, so it is judged as before.
+  if (!named && MS_PACKAGE.test(token)) return true
   if (isCamelName(token)) return true
   // A name beside the token outweighs the alphabet rule.
   if (!named && isAlphabet(token)) return true
@@ -1650,6 +1655,29 @@ const CF_BEACON = /data-cf-beacon=(?:3D)?'[^'<>]{0,800}'/g
 const ASSET_EXT = /^\.(?:png|jpe?g|gif|webp|avif|svg|ico|mp3|mp4|m4a|wav|webm|mov|js|mjs|cjs|css|map|woff2?|ttf|otf)(?![A-Za-z0-9])/i
 const HASHED_ASSET = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_][0-9a-f]{8,64}$/
 
+// Power BI adds a long number to a theme's or image's name
+// (`Corporate_theme4071936258140397.json`): words, then 14 to 17 digits, then a
+// file type that ends the name. Only the endings listed here count: with
+// anything else after it (`.json-x`, `.json@host`) it could be a password.
+const NUMBERED_NAME = /^(?:[A-Za-z][a-z]+_|[A-Z]{2,}_)*[A-Za-z][a-z]+[0-9]{14,17}$/
+const RESOURCE_END =
+  /^\.(?:json|png|jpe?g|gif|svg|bmp|webp)(?:,|[,;:.!?)\]}>|]{0,3}(?:$|[\s"'`<]|\\{1,3}(?:[nrt"'`]|u00(?:0[9ad]|2[027]|3[ce]))))/i
+// Any word for a key in the last 64 characters, however it is joined to the
+// name, and the name is judged. Spaces, symbols and escapes count as one
+// character, so a blank line or an indent does not push the word out of reach.
+const KEY_WORD = new RegExp(`${NAME_WORDS}|pass|pw|cred`, 'i')
+const FILLER = /(?:\\(?:[nrtfbv]|u[0-9A-Fa-f]{4})|[^A-Za-z0-9])+/g
+
+function numberedFile(token: string, offset: number, whole: string): boolean {
+  if (!NUMBERED_NAME.test(token)) return false
+  const end = offset + token.length
+  if (!RESOURCE_END.test(whole.slice(end, end + 24))) return false
+  const before = withoutLiveTags(whole.slice(Math.max(0, offset - 512), offset)).replace(FILLER, '_')
+  // Mostly filler that far back: a key's name may stand before it.
+  if (offset > 512 && before.length < 64) return false
+  return !KEY_WORD.test(before.slice(-64))
+}
+
 // A hashed class name in a <style> block: `.rio-card-header-<hash> {`. It
 // has to be kebab case with two lowercase words before the hash, so a key
 // built from words and `_` (`acme_live_<random>`) is still judged there.
@@ -1689,6 +1717,7 @@ function scrubTokens(text: string, cfg: Config): string {
     const after = whole.slice(offset + token.length, offset + token.length + 8)
     if (ASSET_EXT.test(after) && HASHED_ASSET.test(token) && !NAMED.test(beforeAt(whole, offset))) return token
     if (cssClass(token, offset, whole, after)) return token
+    if (offset !== cutEnd && numberedFile(token, offset, whole)) return token
     if (span === 'soft' || (boundaries.size > 0 && isBoundary(token))) {
       if (!NAMED.test(beforeAt(whole, offset))) return token
     }
